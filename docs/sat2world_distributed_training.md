@@ -12,7 +12,11 @@
 
 所有 rank 协商同一精度。任一 GPU 缺少原生 BF16 时，auto 为整个作业选 FP16。RPC 反投影和原有敏感算子沿用各自的 FP64/FP32 路径。V100 使用包含 sm_70 的 PyTorch CUDA 构建，不依赖额外安装 FlashAttention。同一台机器上选用同型号 GPU 时，各 rank 的速度通常更接近。 [NVIDIA A100 与 V100 Tensor Core 精度](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html)
 
-在包含全部 scene_* 的数据根目录上使用 --all-scenes。已有两份数据根时，使用 --data-root 主目录 --val-root 另一目录 --merge-val-into-train，两个目录的全部场景均进入训练。--all-scenes 默认每场景每轮一个组合。--crops-per-scene 2 将每场景的组合数设为二。数据入口会检查可用视图数、场景覆盖以及裁块与局部 RPC 的有效性。默认分布式数据指纹记录文件路径、大小和纳秒修改时间，适合训练期间保持稳定的数据目录。对数据内容需要逐文件严格校验时，首次启动和以后恢复均使用 --dataset-fingerprint sha256。SHA-256 核验会读取全部源文件，由 rank 0 执行一次。全量目录应先完成整理，训练期间保持数据版本固定。
+在包含全部 scene_* 的数据根目录上使用 --all-scenes。已有两份数据根时，使用 --data-root 主目录 --val-root 另一目录 --merge-val-into-train。全量训练会列出过不了最小视图数的场景及其可用视图数，并把它们记录到 data_manifest.json 的 excluded_train_scenes 中。所有可用场景进入训练。--all-scenes 默认每个可用场景每轮一个组合。--crops-per-scene 2 将每个可用场景的组合数设为二。训练仍检查裁块覆盖率及局部 RPC 的有效性。
+
+首次启动时，rank 0 探查各 TIFF 的尺寸，并把场景、视图、文件路径和影像尺寸写到 work_dirs/enu_data_index。缓存按数据根目录区分，同一工程目录中启动的 smoke、正式训练和断点续训可以共用。也可用 --data-index-cache 指向持久化的共享目录，数据目录可保持只读。启动日志显示 `[startup][data-index] hit` 时，通过目录和影像文件的元数据验证后直接读取索引。目录结构或影像文件发生变化时会重建索引。需要主动重建时，可在一次预检中加 --refresh-data-index。
+
+每次启动仍会检查场景的 RPC 几何是否满足采样要求，并建立用于断点恢复的数据指纹。默认指纹使用训练源文件的路径、大小和纳秒修改时间。需要逐文件校验内容时，新建作业及以后恢复均使用 --dataset-fingerprint sha256，rank 0 在每次启动时读取源文件计算 SHA-256。训练期间保持数据版本固定。
 
 ## 实现
 

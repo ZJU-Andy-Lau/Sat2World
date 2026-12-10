@@ -14,8 +14,10 @@ import os
 import re
 import json
 import time
+from hashlib import sha256
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Optional, Sequence
 
 import numpy as np
@@ -295,6 +297,58 @@ def _write_manifest(root_dir: str | os.PathLike[str], scenes: Sequence[SceneReco
     with tmp.open("w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False)
     os.replace(tmp, p)
+
+
+def _scene_index_stamps(root: Path, scenes: Sequence[SceneRecord]) -> dict:
+    # Directory stamps catch changes to the scene/view layout or triplet names.
+    # RGB file stamps also catch image replacements that can change full_hw.
+    paths = {root}
+    for scene in scenes:
+        for view in scene.views:
+            image = Path(view.image_path)
+            paths.update((image, image.parent, image.parent.parent))
+    stamps = {}
+    for path in sorted(paths):
+        info = path.stat()
+        stamps[str(path.relative_to(root))] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return stamps
+
+
+def load_or_build_scene_index(root_dir, cache_dir, *, refresh=False) -> list[SceneRecord]:
+    """Read the online ENU raster index locally. The trainer owns any rank broadcast."""
+    import fcntl
+
+    root = Path(root_dir).expanduser().resolve(strict=True)
+    cache = Path(cache_dir).expanduser()
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / f"{sha256(os.fsencode(root)).hexdigest()}.json"
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not refresh:
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                scenes = _manifest_dict_to_scenes(root, payload)
+                if (scenes and payload["root"] == str(root)
+                        and payload["index_stamps"] == _scene_index_stamps(root, scenes)):
+                    print(f"[startup][data-index] hit {path} ({len(scenes)} scenes)", flush=True)
+                    return scenes
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+        reason = "refresh requested" if refresh else "missing, stale or invalid index"
+        print(f"[startup][data-index] scanning {root} ({reason})", flush=True)
+        scenes = scan_dataset_root(root)
+        payload = _scenes_to_manifest_dict(root, scenes)
+        payload["index_stamps"] = _scene_index_stamps(root, scenes)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(payload, stream, ensure_ascii=False)
+                stream.close()
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        print(f"[startup][data-index] saved {path} ({len(scenes)} scenes)", flush=True)
+        return scenes
 
 
 def load_or_scan_dataset_root(

@@ -246,11 +246,11 @@ def _overlaps(first, second, margin_deg=0.0005):
     return bool(((first[0] <= second[1] + margin_deg) & (second[0] <= first[1] + margin_deg)).all())
 
 
-def split_scenes(train_path, val_path, config):
+def split_scenes(train_path, val_path, config, *, index_scenes=scan_dataset_root):
     train_root = discover_root(train_path)
     val_root = discover_root(val_path) if val_path else train_root
-    train_scenes = scan_dataset_root(train_root)
-    val_scenes = scan_dataset_root(val_root) if val_root != train_root else train_scenes
+    train_scenes = index_scenes(train_root)
+    val_scenes = index_scenes(val_root) if val_root != train_root else train_scenes
     val_scene_ids = config.get("val_scene_ids") or [val_scenes[-1].scene_id]
     if val_root == train_root:
         val_scenes = [scene for scene in val_scenes if scene.scene_id in val_scene_ids]

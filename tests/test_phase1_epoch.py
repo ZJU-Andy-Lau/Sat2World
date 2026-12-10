@@ -1,5 +1,6 @@
 """Epoch boundaries and restart behavior without requiring a GPU or model weights."""
 
+from functools import partial
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -7,7 +8,17 @@ import tempfile
 
 import torch
 
+from dataset.enu_epoch_dataset import prepare_epoch_enu_samples
+from dataset.io import load_or_build_scene_index
 from scripts import phase1_match as trainer
+
+
+def _write_source_view(root, scene, view):
+    path = root / f"scene_{scene}" / f"view_{view}"
+    path.mkdir(parents=True)
+    for stem, extension in (("image", "tif"), ("height", "tif"), ("rpc", "txt")):
+        (path / f"{stem}_{scene}_{view}.{extension}").touch()
+    return path / f"image_{scene}_{view}.tif"
 
 
 class TinyMatcher(torch.nn.Module):
@@ -19,6 +30,60 @@ class TinyMatcher(torch.nn.Module):
 
 
 class PhaseOneEpochTest(unittest.TestCase):
+    def test_all_scenes_uses_persistent_index_and_budget_after_exclusions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "data"
+            cache = Path(folder) / "index"
+            for scene, count in ((7, 5), (200, 1), (203, 2), (207, 1)):
+                for view in range(count):
+                    _write_source_view(root, scene, view)
+            config = {"all_scenes": True, "views": [3, 5], "train_crops": 100,
+                      "crops_per_scene": 2, "min_footprint_iou": .8}
+            index = partial(load_or_build_scene_index, cache_dir=cache)
+
+            def prepare():
+                return prepare_epoch_enu_samples(root, None, config, 13, source_fingerprint="stat",
+                                                 index_scenes=index)
+
+            with patch("dataset.io.inspect_raster_shape", return_value=(512, 512, 3, "uint8")) as inspect:
+                with patch("dataset.enu_epoch_dataset._center_regions",
+                           side_effect=lambda views: (0., {view.view_id: True for view in views})):
+                    train, val, cold = prepare()
+                    self.assertEqual(inspect.call_count, 9)
+                    self.assertEqual((len(train), val, cold["train_scene_ids"]), (2, [], [7]))
+                    self.assertEqual(cold["excluded_train_scenes"], [
+                        {"scene": 200, "usable_views": 1, "required_views": 3},
+                        {"scene": 203, "usable_views": 2, "required_views": 3},
+                        {"scene": 207, "usable_views": 1, "required_views": 3},
+                    ])
+                    self.assertEqual(len(cold["source_stat"]), 15)
+                    self.assertEqual(prepare()[2], cold)
+                    self.assertEqual(inspect.call_count, 9)
+
+                    _write_source_view(root, 203, 2)
+                    new_train, _, changed = prepare()
+                    self.assertEqual(inspect.call_count, 19)
+                    self.assertEqual((len(new_train), changed["train_scene_ids"]), (4, [7, 203]))
+
+    def test_raster_index_refreshes_modified_images_and_recovers_from_invalid_json(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "data"
+            cache = Path(folder) / "index"
+            image = _write_source_view(root, 0, 0)
+            with patch("dataset.io.inspect_raster_shape", side_effect=[
+                (512, 512, 3, "uint8"), (640, 800, 3, "uint8"),
+                (640, 800, 3, "uint8"), (640, 800, 3, "uint8"),
+            ]) as inspect:
+                self.assertEqual(load_or_build_scene_index(root, cache)[0].views[0].full_hw, (512, 512))
+                image.write_bytes(b"replaced")
+                expected = load_or_build_scene_index(root, cache)
+                self.assertEqual(expected[0].views[0].full_hw, (640, 800))
+                self.assertEqual(load_or_build_scene_index(root, cache, refresh=True), expected)
+                next(cache.glob("*.json")).write_text("{")
+                self.assertEqual(load_or_build_scene_index(root, cache), expected)
+                self.assertEqual(load_or_build_scene_index(root, cache), expected)
+                self.assertEqual(inspect.call_count, 4)
+
     def test_default_enu_phases_share_sampler_and_encoder_settings(self):
         import yaml
 

@@ -50,8 +50,11 @@ def parse_args():
     parser.add_argument("--distributed", action="store_true", help="Use the scene-level trainer, including on one GPU")
     parser.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
     parser.add_argument("--workers", type=int, default=0, help="CPU prefetch workers per rank")
-    parser.add_argument("--all-scenes", action="store_true", help="Train on every scene under --data-root")
+    parser.add_argument("--all-scenes", action="store_true", help="Train on every eligible scene under --data-root")
     parser.add_argument("--crops-per-scene", type=int, help="Global epoch budget per train scene")
+    parser.add_argument("--data-index-cache", type=Path,
+                        help="Shared online ENU index directory (default: work_dirs/enu_data_index)")
+    parser.add_argument("--refresh-data-index", action="store_true", help="Rebuild the online ENU raster index")
     parser.add_argument("--dataset-fingerprint", choices=("stat", "sha256"),
                         help="Distributed dataset identity. Default: stat")
     parser.add_argument("--stage", choices=("match", "geometry"), help="ENU pipeline only")
@@ -1047,6 +1050,8 @@ def _main(args, cleanup):
     if args.crops_per_scene is not None:
         cfg["data"]["crops_per_scene"] = args.crops_per_scene
     online = enu and cfg["data"].get("min_footprint_iou") is not None
+    if not online and (args.data_index_cache is not None or args.refresh_data_index):
+        raise ValueError("--data-index-cache and --refresh-data-index require online ENU sampling")
     if cfg["data"].get("all_scenes"):
         cfg["data"].setdefault("crops_per_scene", 1)
         if not online or args.val_root or cfg["data"].get("merge_val_into_train"):
@@ -1098,10 +1103,16 @@ def _main(args, cleanup):
         data_cfg = enu_data_config(cfg)
         if data_cfg.get("min_footprint_iou") is not None:
             from dataset.enu_epoch_dataset import prepare_epoch_enu_samples
+            from dataset.io import load_or_build_scene_index
 
+            index_scenes = partial(load_or_build_scene_index,
+                                   cache_dir=args.data_index_cache or Path("work_dirs/enu_data_index"),
+                                   refresh=args.refresh_data_index)
             train_samples, val_samples, manifest = primary(
-                lambda: prepare_epoch_enu_samples(args.data_root, args.val_root, data_cfg, seed,
-                                                  source_fingerprint=args.dataset_fingerprint or ("stat" if distributed else "sha256"))
+                lambda: prepare_epoch_enu_samples(
+                    args.data_root, args.val_root, data_cfg, seed, index_scenes=index_scenes,
+                    source_fingerprint=args.dataset_fingerprint or ("stat" if distributed else "sha256"),
+                )
             )
         else:
             train_samples, val_samples, manifest = prepare_enu_samples(
@@ -1120,8 +1131,8 @@ def _main(args, cleanup):
         return
 
     if distributed and is_main_process():
-        print(f"[startup] Indexed {len(train_samples)} training scenes per epoch and {len(val_samples)} validation observations",
-              flush=True)
+        print(f"[startup] Indexed {len(manifest['train_scene_ids'])} training scenes, "
+              f"{len(train_samples)} crops per epoch and {len(val_samples)} validation observations", flush=True)
     if not torch.cuda.is_available():
         raise RuntimeError("training requires CUDA")
     precision = resolve_precision(device, args.precision) if distributed else "bf16"

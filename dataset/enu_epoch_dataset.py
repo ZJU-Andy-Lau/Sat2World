@@ -184,24 +184,27 @@ def _window_at_anchor(view, anchor, offset_rc=(0, 0)):
 
 
 class EpochENUSampler:
-    def __init__(self, scenes, config, seed, count):
+    def __init__(self, scenes, config, seed, count, *, crops_per_scene=None):
         self.config = config
         self.seed = seed
         self.ground_height_quantile = config.get("ground_height_quantile", DEFAULT_GROUND_HEIGHT_QUANTILE)
         sizes = config["views"]
         low, high = (sizes, sizes) if isinstance(sizes, int) else sizes
         self.scenes = []
+        self.excluded_scenes = []
         for scene in scenes:
             views = _candidate_views(scene)
-            if len(views) < low:
-                continue
-            height, regions = _center_regions(views)
-            views = tuple(view for view in views if view.view_id in regions)
             if len(views) >= low:
-                self.scenes.append((scene, views, height, regions, range(low, min(high, len(views))+1)))
+                height, regions = _center_regions(views)
+                views = tuple(view for view in views if view.view_id in regions)
+                if len(views) >= low:
+                    self.scenes.append((scene, views, height, regions, range(low, min(high, len(views))+1)))
+                    continue
+            self.excluded_scenes.append({"scene": scene.scene_id, "usable_views": len(views),
+                                         "required_views": low})
         if not self.scenes:
             raise ValueError(f"no scene has {low} usable views for epoch sampling")
-        self.count = count
+        self.count = len(self.scenes) * crops_per_scene if crops_per_scene is not None else count
 
     def __len__(self):
         return self.count
@@ -314,9 +317,10 @@ class EpochENUSampler:
         raise UnusableCrop(f"epoch {epoch + 1}, crop {slot}: {last_error}")
 
 
-def _merge_training_scenes(train_root, extra_root):
-    primary = list(scan_dataset_root(train_root))
-    extra = scan_dataset_root(extra_root)
+def _merge_training_scenes(train_root, extra_root, *, index_scenes=None):
+    index_scenes = index_scenes or scan_dataset_root
+    primary = list(index_scenes(train_root))
+    extra = index_scenes(extra_root)
     descriptors = [{"scene": scene.scene_id, "source_scene": scene.scene_id, "root": str(train_root)}
                    for scene in primary]
     used_ids = {scene.scene_id for scene in primary}
@@ -332,7 +336,8 @@ def _merge_training_scenes(train_root, extra_root):
     return primary, descriptors
 
 
-def prepare_epoch_enu_samples(train_path, val_path, config, seed, *, source_fingerprint="sha256"):
+def prepare_epoch_enu_samples(train_path, val_path, config, seed, *,
+                              source_fingerprint="sha256", index_scenes=scan_dataset_root):
     merge = config.get("merge_val_into_train", False)
     if merge:
         if not val_path:
@@ -340,21 +345,28 @@ def prepare_epoch_enu_samples(train_path, val_path, config, seed, *, source_fing
         train_root, extra_root = discover_root(train_path), discover_root(val_path)
         if train_root.resolve() == extra_root.resolve():
             raise ValueError("the two training dataset roots must be distinct")
-        train_scenes, scene_sources = _merge_training_scenes(train_root, extra_root)
+        train_scenes, scene_sources = _merge_training_scenes(train_root, extra_root, index_scenes=index_scenes)
         val_root, val_scenes, independent = None, [], None
     elif config.get("all_scenes"):
         train_root = discover_root(train_path)
-        train_scenes = scan_dataset_root(train_root)
+        train_scenes = index_scenes(train_root)
         val_root, val_scenes, independent = None, [], None
     else:
-        train_root, val_root, train_scenes, val_scenes, independent = split_scenes(train_path, val_path, config)
-    crops_per_scene = config.get("crops_per_scene")
-    count = len(train_scenes) * crops_per_scene if crops_per_scene is not None else config["train_crops"]
-    train = EpochENUSampler(train_scenes, config, seed, count)
-    train_ids = [scene.scene_id for scene, *_ in train.scenes]
-    missing = sorted({scene.scene_id for scene in train_scenes}-set(train_ids))
-    if missing:
-        raise UnusableCrop(f"training scenes have too few valid source views: {missing}")
+        train_root, val_root, train_scenes, val_scenes, independent = split_scenes(
+            train_path, val_path, config, index_scenes=index_scenes,
+        )
+    train = EpochENUSampler(train_scenes, config, seed, config["train_crops"],
+                            crops_per_scene=config.get("crops_per_scene"))
+    train_scenes = [scene for scene, *_ in train.scenes]
+    train_ids = [scene.scene_id for scene in train_scenes]
+    if train.excluded_scenes:
+        if not (config.get("all_scenes") or merge):
+            raise UnusableCrop("training scenes have too few valid source views: "
+                               f"{sorted(item['scene'] for item in train.excluded_scenes)}")
+        details = ", ".join(f"{item['scene']} ({item['usable_views']}/{item['required_views']})"
+                            for item in train.excluded_scenes)
+        print(f"[startup] Excluding {len(train.excluded_scenes)} training scenes with too few usable views "
+              f"(scene ID and usable/required): {details}", flush=True)
     if len(train) < len(train_ids):
         raise ValueError("train_crops must allow at least one combination per training scene")
     val = []
@@ -392,6 +404,8 @@ def prepare_epoch_enu_samples(train_path, val_path, config, seed, *, source_fing
         raise ValueError(f"unknown source fingerprint {source_fingerprint}")
     if config.get("all_scenes"):
         manifest["validation_enabled"] = False
+    if train.excluded_scenes:
+        manifest["excluded_train_scenes"] = train.excluded_scenes
     if config.get("affine_augmentation") == "rpc_refit":
         manifest["affine_augmentation"] = "rpc_refit"
         manifest["crop_jitter_px"] = config["crop_jitter_px"]
