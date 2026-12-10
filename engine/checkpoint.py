@@ -26,7 +26,7 @@ from engine.distributed import is_main_process, unwrap_model
 from engine.utils import has_sufficient_disk_space
 
 
-def capture_rng_state() -> dict[str, Any]:
+def capture_rng_state(device: torch.device | None = None) -> dict[str, Any]:
     """采集 Python/NumPy/Torch 的随机数状态。"""
     state: dict[str, Any] = {
         "python": random.getstate(),
@@ -34,12 +34,15 @@ def capture_rng_state() -> dict[str, Any]:
         "torch_cpu": torch.get_rng_state(),
         "torch_cuda": None,
     }
-    if torch.cuda.is_available():
+    if device is not None:
+        if device.type == "cuda":
+            state["torch_cuda_local"] = torch.cuda.get_rng_state(device)
+    elif torch.cuda.is_available():
         state["torch_cuda"] = torch.cuda.get_rng_state_all()
     return state
 
 
-def restore_rng_state(state: dict[str, Any] | None) -> None:
+def restore_rng_state(state: dict[str, Any] | None, device: torch.device | None = None) -> None:
     """恢复随机数状态。"""
     if not state:
         return
@@ -49,7 +52,9 @@ def restore_rng_state(state: dict[str, Any] | None) -> None:
         np.random.set_state(state["numpy"])
     if "torch_cpu" in state:
         torch.set_rng_state(state["torch_cpu"])
-    if torch.cuda.is_available() and state.get("torch_cuda", None) is not None:
+    if device is not None and device.type == "cuda" and state.get("torch_cuda_local") is not None:
+        torch.cuda.set_rng_state(state["torch_cuda_local"], device)
+    elif torch.cuda.is_available() and state.get("torch_cuda", None) is not None:
         torch.cuda.set_rng_state_all(state["torch_cuda"])
 
 

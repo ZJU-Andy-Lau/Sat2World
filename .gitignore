@@ -6,6 +6,7 @@ tmp/
 results/
 cmd/
 work_dirs/
+.tensorboard_archive/
 config/
 *.sh
 test.ipynb

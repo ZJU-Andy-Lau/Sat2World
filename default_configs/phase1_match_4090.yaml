@@ -1,0 +1,46 @@
+seed: 1473
+data:
+  views: 2
+  train_crops: 8
+  val_crops: 2
+  val_scene_ids: []
+  allow_shared_aoi: false
+  min_overlap: 0.20
+  min_visible: 24
+  zero_fraction: 0.20
+  height_tolerance_m: 3.0
+  surface_relief_m: 6.0
+  boundary_margin_px: 1.0
+  height_datum: assumed_ellipsoidal_for_smoke
+  elevation_offset_m: 0.0
+  ray_offsets_m: [-90, -60, -30, 0, 30, 60, 90]
+  enu_scale_m: 200.0
+  height_standardization:
+    mean_m: 0.0
+    scale_m: 100.0
+model:
+  geometry: true
+  activation_checkpointing: true
+  ray_bias_sigma_px: 6.0
+  ray_bias_max: 2.0
+matching:
+  top_k: 4
+  query_chunk: 32
+  train_queries: 128
+  confidence_threshold: 0.30
+  confidence_loss_weight: 0.25
+  fine_heatmap_weight: 0.25
+  fine_heatmap_sigma_px: 2.5
+train:
+  max_updates: 40
+  accumulate_steps: 4
+  val_interval: 10
+  checkpoint_interval: 10
+  schedule_updates: 40
+  warmup_updates: 4
+  head_lr: 0.0002
+  geometry_lr: 0.0001
+  weight_decay: 0.01
+  gradient_clip: 1.0
+  min_lr_ratio: 0.05
+  verify_omega_equivalence: true

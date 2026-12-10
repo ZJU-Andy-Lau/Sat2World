@@ -1,0 +1,166 @@
+"""Actual two-process Gloo tests for the production DDP update and recovery loop."""
+
+import json
+import os
+from pathlib import Path
+import random
+import signal
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from engine.checkpoint import restore_rng_state
+from engine.enu_ddp import SceneCursors, check_single_node, grad_scaler, train_distributed, truncate_event_log
+from scripts.phase1_match import append_event, save_state
+
+
+class _Scenes:
+    def __len__(self):
+        return 7
+
+    def training_sample(self, epoch, slot, cursor, *, paired):
+        return {"cursor": cursor, "metadata": {"scene": slot, "crop_index": slot, "view_ids": [1, 2, 3]}}
+
+
+class _Model(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.main = torch.nn.Parameter(torch.tensor(.85))
+        self.optional = torch.nn.Parameter(torch.tensor(.5))
+
+    def trainable_state(self):
+        return self.state_dict()
+
+
+def _loss(model, x, noise):
+    result = (model.main * (x + 1) / 5 - noise).square()
+    # Used in the first unsynchronized round and absent in the synchronized round.
+    if x % 4 < 2:
+        result += (model.optional - (x + 2) / 10).square()
+    return result
+
+
+def _worker(rank, path):
+    root = Path(path)
+    dist.init_process_group("gloo", init_method=f"file://{root/'rendezvous'}", rank=rank, world_size=2)
+    torch.set_num_threads(1)
+    device = torch.device("cpu")
+    cfg = {"seed": 883, "train": {"max_epochs": 2, "accumulate_steps": 2, "gradient_clip": 100.,
+                                 "checkpoint_interval": 1}}
+
+    def experiment(name, stochastic=False, interrupt=False, resume=False, fault=False):
+        random.seed(13 + rank)
+        np.random.seed(17 + rank)
+        torch.manual_seed(19 + rank)
+        model = _Model()
+        optimizer = torch.optim.SGD([{"name": "head", "params": model.parameters()}], lr=.08, momentum=.8)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0 / (1.0 + .1 * step))
+        scaler = grad_scaler("fp32")
+        progress = {"step": 0, "cursor": 0}
+        checkpoint, log = root / f"{name}.pt", root / f"{name}.jsonl"
+        if resume:
+            previous = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            model.load_state_dict(previous["model"])
+            optimizer.load_state_dict(previous["optimizer"])
+            scheduler.load_state_dict(previous["scheduler"])
+            restore_rng_state(previous["distributed"]["rng_by_rank"][rank], device)
+            progress = previous["progress"]
+            if rank == 0:
+                truncate_event_log(log, progress["cursor"], progress["step"],
+                                   byte_offset=previous["distributed"]["event_log_offset"])
+
+        def objective(model, inputs, labels, sample, cfg, *, generator, export, update):
+            x = sample["cursor"]
+            if interrupt and rank == 1 and x == 1:
+                os.kill(os.getpid(), signal.SIGUSR1)
+            noise = .25
+            if stochastic:
+                noise = (noise + random.random() + float(np.random.random()) + float(torch.rand(()))) / 4.
+            loss = _loss(model, x, noise)
+            if fault and x == 0:
+                loss = loss * float("nan")
+            return loss, {"fit": loss}, {"coarse": 1}, None, [], {}
+
+        train_distributed(
+            model, _Scenes(), optimizer, scheduler, cfg, device, progress, 4,
+            objective=objective, to_device=lambda sample, device: ({}, []), errors=lambda *args: {},
+            checkpoint=lambda states: save_state(
+                checkpoint, model, optimizer, scheduler, {}, {}, progress,
+                distributed_state={"rng_by_rank": states, "scaler": scaler.state_dict(),
+                                   "event_log_offset": log.stat().st_size if log.exists() else 0},
+            ),
+            record=lambda event: append_event(log, event, console=False), precision="fp32", scaler=scaler,
+            workers=2 if stochastic else 0,
+        )
+        return progress
+
+    try:
+        assert experiment("numerical")["step"] == 4
+        skipped = experiment("overflow", fault=True)
+        assert (skipped["step"], skipped["cursor"]) == (3, 14)
+        assert experiment("continuous", stochastic=True)["step"] == 4
+        cut = experiment("restarted", stochastic=True, interrupt=True)
+        assert (cut["step"], cut["cursor"]) == (1, 4)
+        if rank == 0:
+            with (root / "restarted.jsonl").open("a") as stream:
+                stream.write('{"event":"batch","cursor":5,"stale":true}\n{"part')
+        dist.barrier()
+        resumed = experiment("restarted", stochastic=True, resume=True)
+        assert (resumed["step"], resumed["cursor"]) == (4, 14)
+    finally:
+        dist.destroy_process_group()
+
+
+class DistributedENUTest(unittest.TestCase):
+    def test_single_node_launch_checks_visible_devices(self):
+        with patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "4"}), patch.object(torch.cuda, "device_count", return_value=4):
+            check_single_node(4)
+            with self.assertRaisesRegex(ValueError, "single-node DDP"):
+                check_single_node(8)
+        with patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "4"}), patch.object(torch.cuda, "device_count", return_value=2):
+            with self.assertRaisesRegex(ValueError, "only 2 CUDA devices"):
+                check_single_node(4)
+        with patch.object(torch.cuda, "device_count", return_value=0):
+            check_single_node(1)
+
+    def test_global_tail_and_restart_cursor(self):
+        self.assertEqual(list(SceneCursors(0, 5, 2, 3, 0)), [0, 3, 5, 8])
+        self.assertEqual(list(SceneCursors(0, 5, 2, 3, 2)), [2, 4, 7, 9])
+        self.assertEqual(list(SceneCursors(3, 5, 2, 3, 1)), [4, 6, 9])
+        with self.assertRaises(ValueError):
+            SceneCursors(4, 5, 2, 3, 1)
+
+    @unittest.skipUnless(dist.is_gloo_available(), "PyTorch Gloo unavailable")
+    def test_cpu_ddp_true_gradients_signal_and_resume(self):
+        with tempfile.TemporaryDirectory() as temp:
+            mp.spawn(_worker, args=(temp,), nprocs=2, join=True)
+            root = Path(temp)
+            load = lambda name: torch.load(root / f"{name}.pt", map_location="cpu", weights_only=False)
+            restarted, continuous, numerical = load("restarted"), load("continuous"), load("numerical")
+            reference = _Model()
+            optimizer = torch.optim.SGD(reference.parameters(), lr=.08, momentum=.8)
+            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0 / (1.0 + .1 * step))
+            for begin, end in ((0, 4), (4, 7), (7, 11), (11, 14)):
+                optimizer.zero_grad(set_to_none=True)
+                (sum(_loss(reference, x, .25) for x in range(begin, end)) / (end - begin)).backward()
+                optimizer.step()
+                scheduler.step()
+            for key in restarted["model"]:
+                torch.testing.assert_close(numerical["model"][key], reference.state_dict()[key], rtol=0, atol=1e-7)
+                torch.testing.assert_close(restarted["model"][key], continuous["model"][key], rtol=0, atol=0)
+            self.assertEqual(restarted["scheduler"], continuous["scheduler"])
+            for key in restarted["optimizer"]["state"]:
+                torch.testing.assert_close(restarted["optimizer"]["state"][key]["momentum_buffer"],
+                                           continuous["optimizer"]["state"][key]["momentum_buffer"], rtol=0, atol=0)
+            events = [json.loads(line) for line in (root / "restarted.jsonl").read_text().splitlines()]
+            self.assertEqual([row["cursor"] for row in events if row["event"] == "batch"], list(range(1, 15)))
+            self.assertEqual([row["samples"] for row in events if row["event"] == "update"], [4, 3, 4, 3])
+            self.assertEqual([row["cursor"] for row in events if row["event"] == "interrupted"], [])
+            # The interruption record was written after the committed byte offset.
+            overflow = [json.loads(line) for line in (root / "overflow.jsonl").read_text().splitlines()]
+            self.assertEqual([row["cursor"] for row in overflow if row["event"] == "skipped"], [4])

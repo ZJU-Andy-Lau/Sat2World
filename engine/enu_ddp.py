@@ -1,0 +1,399 @@
+"""Scene-level DDP updates and recovery for the online ENU training stages."""
+
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from functools import lru_cache
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import tempfile
+import time
+
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+
+from engine.checkpoint import capture_rng_state
+from engine.distributed import get_rank, get_world_size, is_main_process
+
+
+def check_single_node(world_size):
+    """Validate one CUDA device per worker before starting the NCCL group."""
+    if world_size <= 1:
+        return
+    local_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(world_size)))
+    if local_size != world_size:
+        raise ValueError("Sat2World supports single-node DDP. Launch with torchrun --standalone.")
+    visible = torch.cuda.device_count()
+    if world_size > visible:
+        raise ValueError(f"Requested {world_size} workers but only {visible} CUDA devices are visible. "
+                         "Check CUDA_VISIBLE_DEVICES and --nproc-per-node.")
+
+
+def primary_result(function):
+    """Run local CPU or filesystem work once and broadcast its result or its error."""
+    if get_world_size() == 1:
+        return function()
+    message = [None]
+    if is_main_process():
+        try:
+            message[0] = (True, function())
+        except Exception as error:
+            message[0] = (False, f"{type(error).__name__}: {error}")
+    dist.broadcast_object_list(message, src=0)
+    success, value = message[0]
+    if not success:
+        raise RuntimeError(f"rank 0: {value}")
+    return value
+
+
+def resolve_precision(device, requested):
+    if device.type != "cuda":
+        if requested not in ("auto", "fp32"):
+            raise ValueError("mixed precision ENU training requires CUDA")
+        return "fp32"
+    native_bf16 = torch.cuda.get_device_capability(device)[0] >= 8 and torch.cuda.is_bf16_supported()
+    ranks = torch.tensor(int(native_bf16), device=device)
+    if get_world_size() > 1:
+        dist.all_reduce(ranks, op=dist.ReduceOp.MIN)
+    if requested == "bf16" and not bool(ranks):
+        raise ValueError("BF16 requires native support on every rank. Use --precision auto or fp16.")
+    if requested == "auto":
+        return "bf16" if bool(ranks) else "fp16"
+    return requested
+
+
+def amp_context(device, precision):
+    if device.type != "cuda" or precision == "fp32":
+        return nullcontext()
+    return torch.autocast("cuda", dtype=torch.bfloat16 if precision == "bf16" else torch.float16)
+
+
+def grad_scaler(precision):
+    return torch.amp.GradScaler("cuda", enabled=precision == "fp16", init_scale=1024.)
+
+
+class SceneCursors:
+    """Identical microstep schedules on all ranks, with zero-weight tail padding."""
+
+    def __init__(self, start, crops, epochs, world, rank):
+        self.start, self.crops, self.limit, self.world, self.rank = start, crops, crops * epochs, world, rank
+        if not 0 <= start <= self.limit or (start % crops) % world:
+            raise ValueError("checkpoint cursor must be at a global microstep boundary")
+
+    def __iter__(self):
+        for base in self.microsteps():
+            epoch_end = (base // self.crops + 1) * self.crops
+            yield min(base + self.rank, epoch_end - 1)
+
+    def microsteps(self):
+        base = self.start
+        while base < self.limit:
+            yield base
+            epoch_end = (base // self.crops + 1) * self.crops
+            base = min(base + self.world, epoch_end)
+
+
+class SceneSamples:
+    """Deterministic crop and augmentation keyed by epoch and real global cursor."""
+
+    def __init__(self, sampler, seed, paired):
+        self.sampler, self.seed, self.paired = sampler, seed, paired
+
+    @lru_cache(maxsize=2)
+    def _order(self, epoch):
+        generator = torch.Generator().manual_seed(self.seed + epoch)
+        return torch.randperm(len(self.sampler), generator=generator).tolist()
+
+    def __getitem__(self, cursor):
+        epoch, index = divmod(cursor, len(self.sampler))
+        return self.sampler.training_sample(epoch, self._order(epoch)[index], cursor, paired=self.paired)
+
+
+@contextmanager
+def _scene_loader(samples, positions, workers):
+    """Prepare a bounded number of CPU scenes without advancing the saved cursor."""
+    if not workers:
+        yield (samples[cursor] for cursor in positions)
+        return
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="enu-crop")
+    cursors = iter(positions)
+    prepared = deque()
+
+    def submit():
+        cursor = next(cursors, None)
+        if cursor is not None:
+            prepared.append(pool.submit(samples.__getitem__, cursor))
+
+    def consume():
+        while prepared:
+            sample = prepared.popleft().result()
+            submit()
+            yield sample
+
+    try:
+        for _ in range(workers):
+            submit()
+        yield consume()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+class ObjectiveForward(torch.nn.Module):
+    """DDP sees the loss graph, including encode/reconstruct calls inside the objective."""
+
+    def __init__(self, model, objective, cfg):
+        super().__init__()
+        self.model, self.objective, self.cfg = model, objective, cfg
+
+    def forward(self, inputs, labels, sample, generator, export, update):
+        loss, components, supports, stats, examples, extra = self.objective(
+            self.model, inputs, labels, sample, self.cfg, generator=generator, export=export, update=update,
+        )
+        self.report = ({key: value.detach() for key, value in components.items()}, supports, stats, examples, extra)
+        return loss
+
+
+def _wrap(forward, device):
+    if get_world_size() == 1:
+        return forward
+    options = {"device_ids": [device.index], "output_device": device.index} if device.type == "cuda" else {}
+    return DistributedDataParallel(forward, find_unused_parameters=True, broadcast_buffers=False,
+                                   gradient_as_bucket_view=True, **options)
+
+
+def _gather_primary(value):
+    world = get_world_size()
+    if world == 1:
+        return [value]
+    output = [None] * world if is_main_process() else None
+    dist.gather_object(value, output, dst=0)
+    return output
+
+
+@contextmanager
+def _stop_signals():
+    requested = [False]
+
+    def request(signum, frame):
+        requested[0] = True
+
+    previous = {sig: signal.signal(sig, request) for sig in (signal.SIGTERM, signal.SIGUSR1)}
+    try:
+        yield requested
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def truncate_event_log(path, cursor, update, *, byte_offset=None):
+    """Atomically remove records written after the last committed checkpoint."""
+    path = Path(path)
+    if not path.exists():
+        return
+    if type(byte_offset) is int and 0 <= byte_offset <= path.stat().st_size:
+        with path.open("r+b") as stream:
+            stream.truncate(byte_offset)
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as out:
+        temp = Path(out.name)
+        try:
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if event.get("cursor", 0) <= cursor and event.get("step", 0) <= update:
+                        out.write(line if line.endswith("\n") else line + "\n")
+            out.flush()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def _finite_values(values):
+    return {key: value for key, value in values.items()
+            if isinstance(value, (int, float)) and math.isfinite(value)}
+
+
+def _scene_report(cursor, sample, finite, loss, report, errors, cfg):
+    components, support, stats, _, extra = report
+    meta = sample["metadata"]
+    return {
+        "event": "batch", "cursor": cursor + 1, "rank": get_rank(), "scene": meta["scene"],
+        "crop": meta["crop_index"], "views": meta["view_ids"], "status": "ok" if finite else "nonfinite_loss",
+        "loss": _finite_values({"total": float(loss.detach()), **{k: float(v) for k, v in components.items()}}),
+        "supports": dict(support), "errors": _finite_values(errors(cfg, stats, extra)),
+        **{key: meta[key] for key in ("windows", "input_height_m", "view_pixel_shifts_px") if key in meta},
+    }
+
+
+def _average(records, field):
+    totals, counts = Counter(), Counter()
+    for item in records:
+        values = item[field]
+        totals.update(values)
+        counts.update(values.keys())
+    return {key: total / counts[key] for key, total in totals.items()}
+
+
+def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, monitor, record):
+    active = sorted((row for rank, _ in rows for row in rank), key=lambda row: row["cursor"])
+    peaks = [peak for _, peak in rows if peak is not None]
+    runtime = {"seconds": elapsed, "gradient_norm": norm}
+    runtime["elapsed_seconds"] = progress.get("elapsed_seconds", 0.)
+    runtime["eta_seconds"] = runtime["elapsed_seconds"] * (crops * epochs - progress["cursor"]) / progress["cursor"]
+    if peaks:
+        runtime["max_peak_allocated_mib"] = max(peak[0] for peak in peaks)
+        runtime["max_peak_reserved_mib"] = max(peak[1] for peak in peaks)
+    epoch = (progress["cursor"] - 1) // crops + 1
+    for row in active:
+        row["epoch"], row["batch"] = divmod(row["cursor"] - 1, crops)
+        row["epoch"] += 1
+        row["batch"] += 1
+        record(row)
+    loss, errors = _average(active, "loss"), _average(active, "errors")
+    support = Counter()
+    for item in active:
+        support.update(item["supports"])
+    event = {"event": "update" if valid else "skipped", "step": progress["step"], "cursor": progress["cursor"],
+             "epoch": epoch, "samples": len(active), "seconds": elapsed, "loss": loss, "errors": errors,
+             "supports": dict(support), "learning_rates": rates, **runtime}
+    record(event)
+
+    if valid:
+        for field in ("loss", "errors"):
+            sums = progress.setdefault(f"epoch_{field}", {})
+            for row in active:
+                for key, value in row[field].items():
+                    count, total = sums.get(key, (0, 0.))
+                    sums[key] = (count + 1, total + value)
+
+    def fmt(key, unit=""):
+        return f"{errors[key]:.3g}{unit}" if key in errors else "-"
+
+    print(f"E{epoch}/{epochs} U{progress['step']} samples={len(active)} L={loss.get('total', math.nan):.4g} "
+          f"M={fmt('match_error_px', 'px')} A={fmt('affine_error_px', 'px')} H={fmt('height_error_m', 'm')} "
+          f"XY={fmt('xy_error_m', 'm')} 3D={fmt('3d_error_m', 'm')} {elapsed:.2f}s "
+          f"T={runtime['elapsed_seconds']/3600:.2f}h ETA={runtime['eta_seconds']/3600:.2f}h"
+          + ("" if valid else " [skipped]"), flush=True)
+    if monitor:
+        for name, values in (("loss", loss), ("error", errors), ("support", support), ("lr", rates),
+                             ("runtime", runtime)):
+            monitor.scalars(f"train/update/{name}", values, progress["cursor"])
+    if progress["cursor"] % crops == 0:
+        epoch_report = {"event": "epoch", "epoch": epoch, "step": progress["step"], "cursor": progress["cursor"]}
+        for field in ("loss", "errors"):
+            sums = progress.pop(f"epoch_{field}", {})
+            epoch_report[field] = {key: total / count for key, (count, total) in sums.items()}
+            if monitor:
+                monitor.scalars(f"train/epoch/{field}", epoch_report[field], progress["cursor"])
+        record(epoch_report)
+
+
+def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progress, stop,
+                      *, objective, to_device, errors, checkpoint, record, precision, scaler,
+                      workers=0, monitor=None, validation=None):
+    options = cfg["train"]
+    crops, epochs, world = len(sampler), options["max_epochs"], get_world_size()
+    paired = cfg.get("geometry", {}).get("cross_view_rays") and cfg["geometry"].get("paired_affine", True)
+    positions = SceneCursors(progress["cursor"], crops, epochs, world, get_rank())
+    forward = ObjectiveForward(model, objective, cfg)
+    ddp = _wrap(forward, device)
+    params = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    total_start = time.perf_counter()
+    elapsed_before = progress.get("elapsed_seconds", 0.)
+
+    def save():
+        states = _gather_primary(capture_rng_state(device))
+
+        def commit():
+            if monitor:
+                monitor.flush()
+            checkpoint(states)
+
+        primary_result(commit)
+
+    with _stop_signals() as stopping:
+        if progress["step"] == progress["cursor"] == 0:
+            save()
+        samples = SceneSamples(sampler, cfg["seed"], paired)
+        with _scene_loader(samples, positions, workers) as data:
+            while progress["cursor"] < positions.limit and progress["step"] < stop:
+                start = time.perf_counter()
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
+                base = progress["cursor"]
+                epoch, position = divmod(base, crops)
+                count = min(crops - position, world * options["accumulate_steps"])
+                rounds = math.ceil(count / world)
+                reports = []
+                invalid, local_support = False, 0
+                rates = {group["name"]: group["lr"] for group in optimizer.param_groups}
+                optimizer.zero_grad(set_to_none=True)
+                ddp.train()
+                for micro in range(rounds):
+                    rank_offset = micro * world + get_rank()
+                    active = rank_offset < count
+                    cursor = base + min(rank_offset, count - 1)
+                    sample = next(data)
+                    preview = bool(monitor and active and position == 0 and micro == 0)
+                    inputs, labels = to_device(sample, device)
+                    generator = torch.Generator().manual_seed(cfg["seed"] + 25007 + cursor)
+                    sync = ddp.no_sync() if world > 1 and micro < rounds - 1 else nullcontext()
+                    with sync:
+                        with amp_context(device, precision):
+                            loss = ddp(inputs, labels, sample, generator, preview, progress["step"])
+                        scaled = torch.nan_to_num(loss, nan=0., posinf=0., neginf=0.) * (world / count if active else 0.)
+                        scaler.scale(scaled).backward()
+                    if active:
+                        finite = bool(torch.isfinite(loss.detach()))
+                        invalid |= not finite
+                        local_support += forward.report[1].get("coarse", 0)
+                        reports.append(_scene_report(cursor, sample, finite, loss, forward.report, errors, cfg))
+                        if preview and finite:
+                            _, _, _, examples, extra = forward.report
+                            monitor.preview(sample, examples, epoch + 1, cursor + 1)
+                            if "export" in extra:
+                                monitor.geometry_preview(sample, extra["export"], "train/geometry", cursor + 1)
+                scaler.unscale_(optimizer)
+                norm = float(torch.nn.utils.clip_grad_norm_(params, options["gradient_clip"]))
+                flags = torch.tensor([invalid or not math.isfinite(norm), local_support, stopping[0]],
+                                     dtype=torch.int64, device=device)
+                if world > 1:
+                    dist.all_reduce(flags, op=dist.ReduceOp.SUM)
+                bad, support, stop_requested = flags.tolist()
+                valid = not bad and support > 0
+                if valid:
+                    scaler.step(optimizer)
+                    scheduler.step()
+                    progress["step"] += 1
+                scaler.update()
+                progress["cursor"] = base + count
+                progress["elapsed_seconds"] = elapsed_before + time.perf_counter() - total_start
+                progress["consecutive_skips"] = 0 if valid else progress.get("consecutive_skips", 0) + 1
+                peak = None
+                if device.type == "cuda":
+                    peak = (torch.cuda.max_memory_allocated(device) / 2**20,
+                            torch.cuda.max_memory_reserved(device) / 2**20)
+                rows = _gather_primary((reports, peak))
+                if is_main_process():
+                    _rank0_report(rows, valid, norm if math.isfinite(norm) else None, rates, progress, crops, epochs,
+                                  time.perf_counter() - start, monitor, record)
+                if progress["consecutive_skips"] >= 16:
+                    raise FloatingPointError("16 consecutive distributed updates had nonfinite gradients or no matching support")
+                epoch_done = progress["cursor"] % crops == 0
+                final = progress["step"] >= stop or progress["cursor"] >= positions.limit
+                if validation and epoch_done and (epoch + 1) % options.get("val_every_epochs", 1) == 0:
+                    primary_result(validation)
+                due = valid and progress["step"] % options["checkpoint_interval"] == 0
+                if epoch_done or final or due or stop_requested:
+                    save()
+                if stop_requested:
+                    if is_main_process():
+                        record({"event": "interrupted", "step": progress["step"], "cursor": progress["cursor"]})
+                    return

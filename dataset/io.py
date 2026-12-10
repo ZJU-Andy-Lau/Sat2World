@@ -439,8 +439,16 @@ def _read_tif_with_tifffile(path: str) -> tuple[np.ndarray, Optional[float]]:
     """用 tifffile 读取 tif，返回数组与 nodata(None)。"""
     import tifffile
 
-    arr = tifffile.imread(path)
-    return arr, None
+    with tifffile.TiffFile(path) as tif:
+        arr = tif.asarray()
+        tag = tif.pages[0].tags.get(42113)  # GDAL_NODATA
+        nodata = None
+        if tag is not None:
+            try:
+                nodata = float(tag.value)
+            except (TypeError, ValueError):
+                pass
+    return arr, nodata
 
 
 def _read_tif(path: str, window: tuple[int, int, int, int] | None = None) -> tuple[np.ndarray, Optional[float]]:
@@ -459,7 +467,8 @@ def _read_tif(path: str, window: tuple[int, int, int, int] | None = None) -> tup
             nodata = ds.nodata
         return arr, nodata
     except Exception as e:
-        print(f"use rasterio error:{e}")
+        if not isinstance(e, ImportError):
+            print(f"use rasterio error:{e}")
         try:
             arr, nodata = _read_tif_with_tifffile(path)
             if window is not None:
@@ -489,7 +498,8 @@ def read_image_tif(
     image_scale_mode: str = "dtype",
     *,
     window: tuple[int, int, int, int] | None = None,
-) -> torch.Tensor:
+    return_valid_mask: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """读取 RGB 影像 tif 并输出 [3,H,W] float32。
 
     参数:
@@ -500,7 +510,7 @@ def read_image_tif(
     返回:
         image: torch.float32, [3,H,W]。
     """
-    arr, _ = _read_tif(path, window=window)
+    arr, nodata = _read_tif(path, window=window)
     arr = _to_chw(arr)
 
     if arr.shape[0] == 1:
@@ -509,6 +519,21 @@ def read_image_tif(
         arr = arr[:3]
     else:
         raise ValueError(f"Invalid channel number in image: {arr.shape[0]} at {path}")
+
+    if return_valid_mask:
+        valid = np.isfinite(arr).all(axis=0)
+        if nodata is not None and not np.isnan(nodata):
+            valid &= ~(arr == nodata).all(axis=0)
+        try:
+            import rasterio
+            from rasterio.windows import Window
+
+            with rasterio.open(path) as ds:
+                mask_window = None if window is None else Window(window[1], window[0], window[3], window[2])
+                valid &= ds.dataset_mask(window=mask_window) > 0
+        except (ImportError, OSError):
+            pass
+        arr = np.where(valid[None], arr, 0)
 
     if image_scale_mode == "dtype":
         if np.issubdtype(arr.dtype, np.integer):
@@ -524,7 +549,10 @@ def read_image_tif(
     if not np.isfinite(arr).all():
         raise ValueError(f"Image contains NaN/Inf: {path}")
 
-    return torch.from_numpy(arr).to(torch.float32)
+    image = torch.from_numpy(arr).to(torch.float32)
+    if return_valid_mask:
+        return image, torch.from_numpy(valid)
+    return image
 
 
 def read_height_tif(path: str, *, window: tuple[int, int, int, int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:

@@ -1,0 +1,64 @@
+pipeline: enu
+training_stage: match
+seed: 1473
+data:
+  views: [3, 5]
+  min_footprint_iou: 0.80
+  crop_jitter_px: 32
+  ground_height_quantile: 0.20
+  height_jitter_m: 3.0
+  train_crops: 24
+  val_crops: 6
+  min_overlap: 0.20
+  min_ray_valid: 0.995
+  height_tolerance_m: 3.0
+  surface_relief_m: 6.0
+  boundary_margin_px: 1.0
+  height_datum: assumed_ellipsoidal_for_smoke
+  elevation_offset_m: 0.0
+  fine_ray_grid: 128
+  ray_up_m: [-90, -60, -30, 0, 30, 60, 90]
+  fit:
+    grid: 17
+    levels: 9
+    up_range_m: [-125, 125]
+    limits_px: {p95_px: 0.05, p99_px: 0.10, max_px: 0.25}
+model:
+  geometry: true
+  activation_checkpointing: true
+  camera_pool: regions
+  lora: {enabled: true, rank: 8, alpha: 16, dropout: 0.0}
+matching:
+  top_k: 4
+  query_chunk: 32
+  train_queries: 128
+  confidence_threshold: 0.30
+  confidence_loss_weight: 0.25
+  fine_heatmap_weight: 0.25
+  fine_heatmap_sigma_px: 2.5
+geometry:
+  dense_grid: 128
+  continuous_dense_grid: true
+  affine_augmentation: rpc_refit
+  online_train_affine_px: [3.0, 10.0]
+  clean_reference: true
+train:
+  max_epochs: 50
+  val_every_epochs: 5
+  log_each_batch: true
+  accumulate_steps: 4
+  val_interval: 10
+  checkpoint_interval: 10
+  warmup_updates: 4
+  head_lr: 0.0002
+  geometry_lr: 0.0001
+  lora_lr: 0.0001
+  weight_decay: 0.01
+  gradient_clip: 1.0
+  min_lr_ratio: 0.05
+  verify_omega_equivalence: true
+
+tensorboard:
+  enabled: true
+  log_dir: tensorboard
+  max_visual_points: 12
