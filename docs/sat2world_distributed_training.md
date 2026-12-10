@@ -2,7 +2,7 @@
 
 ## 训练方式
 
-在一台机器上用现有 PyTorch 环境启动 scripts.phase1_match。使用 PyTorch 自带的 torchrun 或 python -m torch.distributed.run 启动时，每张 GPU 对应一个进程，进程按 LOCAL_RANK 选卡，GPU 之间使用 PyTorch CUDA 构建提供的 NCCL。CPU 预取与文件锁使用 Python 标准库，沿用工程已有的 Ω、地理数据和 TensorBoard 环境。一个进程的一次前向完整处理一个 3–5 视裁块组合。组合内的注意力、匹配、仿射与 ENU 三维监督都在本卡完成。阶段一、二、三共享同一分布式训练入口，各阶段保留原有模型与损失。 [PyTorch DDP](https://docs.pytorch.org/docs/2.3/generated/torch.nn.parallel.DistributedDataParallel.html)
+在一台机器上用现有 PyTorch 环境启动 scripts.phase1_match。使用 PyTorch 自带的 torchrun 或 python -m torch.distributed.run 启动时，每张 GPU 对应一个进程，进程按 LOCAL_RANK 选卡，GPU 张量使用 PyTorch CUDA 构建提供的 NCCL。PyTorch 含 Gloo 时，数据清单、指标和随机状态等 CPU 对象通过本机 Gloo 组传输。CPU 预取与文件锁使用 Python 标准库，沿用工程已有的 Ω、地理数据和 TensorBoard 环境。一个进程的一次前向完整处理一个 3–5 视裁块组合。组合内的注意力、匹配、仿射与 ENU 三维监督都在本卡完成。阶段一、二、三共享同一分布式训练入口，各阶段保留原有模型与损失。 [PyTorch DDP](https://docs.pytorch.org/docs/2.3/generated/torch.nn.parallel.DistributedDataParallel.html)
 
 | GPU | --precision auto 的运行精度 | 恢复状态 |
 | --- | --- | --- |
@@ -132,10 +132,36 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 
 从其他机器访问训练机时可用 SSH 端口转发后访问 http://127.0.0.1:6010。工作目录中的 config.json、data_manifest.json、environment.json 用来核对生效配置、场景范围和分布式运行精度。训练输出的 last.pt 使用阶段一到阶段三原有模型格式，可作为下一阶段的 --init-from。
 
+## 启动失败排查
+
+阶段三法向配置的文件名为 default_configs/enu_stage3_normal_finetune_4090.yaml。配置文件的存在性和格式在启动分布式通信前检查。torchrun 报 exitcode -11 表示某个进程收到了 SIGSEGV，应结合该进程更早的日志定位。其他进程收到的 SIGTERM 是退出收尾。
+
+可在新工作目录先用 --workers 0 --max-updates 2，启动器用 --max-restarts=0，并在命令前设置 PYTHONFAULTHANDLER=1 NCCL_DEBUG=INFO。启动日志标出通信、数据索引、权重核验和 DDP 参数同步的边界。通过两次更新以后，可逐步调高预取线程数，再运行完整预算。 [NCCL 官方故障排查](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html)
+
+如果仍在 NCCL 初始化或参数同步处崩溃，可在同一环境运行这个独立四卡通信探针。预期每个 rank 打印 4.0。
+
+~~~bash
+PYTHONFAULTHANDLER=1 NCCL_DEBUG=INFO python -m torch.distributed.run \
+  --standalone --nproc-per-node=4 --max-restarts=0 --no-python python -u -c '
+import os
+import torch
+import torch.distributed as dist
+local_rank = int(os.environ["LOCAL_RANK"])
+torch.cuda.set_device(local_rank)
+dist.init_process_group("nccl")
+value = torch.ones(1, device=f"cuda:{local_rank}")
+dist.all_reduce(value)
+print(f"rank={dist.get_rank()} sum={value.item()}", flush=True)
+dist.destroy_process_group()
+'
+~~~
+
+如果探针失败，保留 NCCL 日志与 nvidia-smi topo -m、df -h /dev/shm、python -m torch.utils.collect_env 的输出，用于核对驱动、设备拓扑和容器配置。
+
 ## 本次验收
 
 - 两进程 CPU/Gloo 真正运行 DDP 前向与梯度归约。不同 rank 的分支使用情况不同，尾批只有部分 rank 有真实样本，最终参数与串行逐场景均值一致。一个 rank 注入非有限损失时，两个进程都跳过该更新。
 - 在 Gloo 测试中向非主 rank 发送 SIGUSR1，完成当前更新并保存。恢复后的模型、优化器动量和学习率调度与连续运行逐项相等，CPU 测试覆盖按 rank 恢复 Python、NumPy 和 Torch 随机状态，GPU 冒烟覆盖本卡 CUDA 状态。另验证了未提交 JSONL 日志回滚。
 - 本机单张 RTX 4090 D 对真实 JAX 阶段三模型执行了 FP16 启动和自动恢复，验证 GradScaler、AdamW 步数、全局游标与 TensorBoard。另以 torchrun 的 BF16 路径在第 1 次更新提交后强制终止 worker，启动器自动拉起进程，完成第 2 次更新。六个场景的日志游标连续且无重复。
 - 本地另一份 data/train_tmp 含 3 个场景、51 张源影像。全场景 BF16 训练跨两次进程启动完成 2 次更新，六个组合的日志连续，最终日志字节位置与 checkpoint 一致。
-- 验收机器只有一张 RTX 4090 D，真实多 GPU 的 NCCL 通信、显存和吞吐需在目标 A100 或 V100 机器上实测。回归测试中既有的自由网平差冒烟用例需要本环境缺少的 baseline.free_ba，其余测试中 58 项通过、1 项可选 TIFF 读取器用例跳过。
+- 验收机器只有一张 RTX 4090 D，真实多 GPU 的 NCCL 通信、显存和吞吐需在目标 A100 或 V100 机器上实测。回归测试中既有的自由网平差冒烟用例需要本环境缺少的 baseline.free_ba，其余测试中 59 项通过、1 项可选 TIFF 读取器用例跳过。

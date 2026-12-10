@@ -1,11 +1,13 @@
 """Actual two-process Gloo tests for the production DDP update and recovery loop."""
 
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import random
 import signal
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +17,9 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from engine.checkpoint import restore_rng_state
-from engine.enu_ddp import SceneCursors, check_single_node, grad_scaler, train_distributed, truncate_event_log
+from engine.enu_ddp import (SceneCursors, check_single_node, grad_scaler, primary_result,
+                            train_distributed, truncate_event_log)
+from scripts import phase1_match as trainer
 from scripts.phase1_match import append_event, save_state
 
 
@@ -49,6 +53,8 @@ def _worker(rank, path):
     root = Path(path)
     dist.init_process_group("gloo", init_method=f"file://{root/'rendezvous'}", rank=rank, world_size=2)
     torch.set_num_threads(1)
+    control_group = dist.new_group(backend="gloo")
+    assert primary_result(lambda: {"rank": rank}, group=control_group) == {"rank": 0}
     device = torch.device("cpu")
     cfg = {"seed": 883, "train": {"max_epochs": 2, "accumulate_steps": 2, "gradient_clip": 100.,
                                  "checkpoint_interval": 1}}
@@ -95,7 +101,7 @@ def _worker(rank, path):
                                    "event_log_offset": log.stat().st_size if log.exists() else 0},
             ),
             record=lambda event: append_event(log, event, console=False), precision="fp32", scaler=scaler,
-            workers=2 if stochastic else 0,
+            workers=2 if stochastic else 0, control_group=control_group,
         )
         return progress
 
@@ -117,6 +123,14 @@ def _worker(rank, path):
 
 
 class DistributedENUTest(unittest.TestCase):
+    def test_bad_config_is_reported_before_any_distributed_initialization(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
+            path = Path(temp) / "enu_stages_normal_finetune_4090.yaml"
+            with patch.dict(os.environ, {"WORLD_SIZE": "4"}), patch.object(trainer, "init_distributed") as init:
+                with self.assertRaisesRegex(FileNotFoundError, "Training config file not found.*enu_stages"):
+                    trainer._main(SimpleNamespace(config=str(path)), cleanup)
+            init.assert_not_called()
+
     def test_single_node_launch_checks_visible_devices(self):
         with patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "4"}), patch.object(torch.cuda, "device_count", return_value=4):
             check_single_node(4)

@@ -33,7 +33,14 @@ def check_single_node(world_size):
                          "Check CUDA_VISIBLE_DEVICES and --nproc-per-node.")
 
 
-def primary_result(function):
+def cpu_control_group():
+    """Keep pickled sampler data, metrics and RNG state off CUDA when Gloo is present."""
+    if get_world_size() > 1 and dist.get_backend() == "nccl" and dist.is_gloo_available():
+        return dist.new_group(backend="gloo")
+    return None
+
+
+def primary_result(function, *, group=None):
     """Run local CPU or filesystem work once and broadcast its result or its error."""
     if get_world_size() == 1:
         return function()
@@ -43,7 +50,7 @@ def primary_result(function):
             message[0] = (True, function())
         except Exception as error:
             message[0] = (False, f"{type(error).__name__}: {error}")
-    dist.broadcast_object_list(message, src=0)
+    dist.broadcast_object_list(message, src=0, group=group)
     success, value = message[0]
     if not success:
         raise RuntimeError(f"rank 0: {value}")
@@ -165,12 +172,12 @@ def _wrap(forward, device):
                                    gradient_as_bucket_view=True, **options)
 
 
-def _gather_primary(value):
+def _gather_primary(value, group):
     world = get_world_size()
     if world == 1:
         return [value]
     output = [None] * world if is_main_process() else None
-    dist.gather_object(value, output, dst=0)
+    dist.gather_object(value, output, dst=0, group=group)
     return output
 
 
@@ -297,30 +304,36 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
 
 def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progress, stop,
                       *, objective, to_device, errors, checkpoint, record, precision, scaler,
-                      workers=0, monitor=None, validation=None):
+                      workers=0, monitor=None, validation=None, control_group=None):
     options = cfg["train"]
     crops, epochs, world = len(sampler), options["max_epochs"], get_world_size()
     paired = cfg.get("geometry", {}).get("cross_view_rays") and cfg["geometry"].get("paired_affine", True)
     positions = SceneCursors(progress["cursor"], crops, epochs, world, get_rank())
     forward = ObjectiveForward(model, objective, cfg)
+    if world > 1 and is_main_process():
+        print("[startup] Synchronizing DDP model replicas", flush=True)
     ddp = _wrap(forward, device)
+    if world > 1 and is_main_process():
+        print("[startup] DDP replicas synchronized", flush=True)
     params = [parameter for parameter in model.parameters() if parameter.requires_grad]
     total_start = time.perf_counter()
     elapsed_before = progress.get("elapsed_seconds", 0.)
 
     def save():
-        states = _gather_primary(capture_rng_state(device))
+        states = _gather_primary(capture_rng_state(device), control_group)
 
         def commit():
             if monitor:
                 monitor.flush()
             checkpoint(states)
 
-        primary_result(commit)
+        primary_result(commit, group=control_group)
 
     with _stop_signals() as stopping:
         if progress["step"] == progress["cursor"] == 0:
             save()
+        if world > 1 and is_main_process():
+            print(f"[startup] Preparing first scene with {workers} CPU prefetch workers per rank", flush=True)
         samples = SceneSamples(sampler, cfg["seed"], paired)
         with _scene_loader(samples, positions, workers) as data:
             while progress["cursor"] < positions.limit and progress["step"] < stop:
@@ -380,7 +393,7 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                 if device.type == "cuda":
                     peak = (torch.cuda.max_memory_allocated(device) / 2**20,
                             torch.cuda.max_memory_reserved(device) / 2**20)
-                rows = _gather_primary((reports, peak))
+                rows = _gather_primary((reports, peak), control_group)
                 if is_main_process():
                     _rank0_report(rows, valid, norm if math.isfinite(norm) else None, rates, progress, crops, epochs,
                                   time.perf_counter() - start, monitor, record)
@@ -389,7 +402,7 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                 epoch_done = progress["cursor"] % crops == 0
                 final = progress["step"] >= stop or progress["cursor"] >= positions.limit
                 if validation and epoch_done and (epoch + 1) % options.get("val_every_epochs", 1) == 0:
-                    primary_result(validation)
+                    primary_result(validation, group=control_group)
                 due = valid and progress["step"] % options["checkpoint_interval"] == 0
                 if epoch_done or final or due or stop_requested:
                     save()

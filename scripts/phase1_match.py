@@ -6,7 +6,9 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack, nullcontext
 import errno
+import faulthandler
 import fcntl
+from functools import partial
 import hashlib
 import json
 import math
@@ -19,12 +21,13 @@ import time
 import numpy as np
 import torch
 import yaml
+from torch.distributed.elastic.multiprocessing.errors import record as elastic_record
 
 from dataset.phase1_dataset import MAX_AFFINE_SHIFT_PX, prepare_samples
 from engine.checkpoint import capture_rng_state, restore_rng_state
 from engine.distributed import get_world_size, init_distributed, is_main_process, seed_everything
-from engine.enu_ddp import (amp_context, check_single_node, grad_scaler, primary_result, resolve_precision,
-                            train_distributed, truncate_event_log)
+from engine.enu_ddp import (amp_context, check_single_node, cpu_control_group, grad_scaler,
+                            primary_result, resolve_precision, train_distributed, truncate_event_log)
 from loss.phase1_objective import MatchStatistics, matching_objective
 from model.phase1_matcher import Phase1Matcher
 from third_party import vggt_omega
@@ -979,12 +982,26 @@ def train(model, train_samples, val_samples, optimizer, scheduler, cfg, immutabl
 
 
 def _main(args, cleanup):
+    config_path = Path(args.config).expanduser()
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Training config file not found: {config_path}")
+    config_text = config_path.read_text()
+    cfg = json.loads(config_text) if config_path.suffix.lower() == ".json" else yaml.safe_load(config_text)
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Training config must be a mapping: {config_path}")
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     distributed = args.distributed or world_size > 1 or args.precision != "auto"
     if distributed:
         check_single_node(world_size)
+    if world_size > 1 and int(os.environ.get("RANK", "0")) == 0:
+        print(f"[startup] Initializing {world_size} NCCL ranks for {config_path}", flush=True)
     runtime = init_distributed() if distributed else None
+    control_group = cpu_control_group() if distributed else None
+    primary = partial(primary_result, group=control_group)
     device = runtime["device"] if distributed else torch.device("cuda:0")
+    if world_size > 1 and is_main_process():
+        control_backend = "gloo" if control_group is not None else "nccl"
+        print(f"[startup] Distributed groups initialized (object traffic: {control_backend})", flush=True)
     if distributed and device.type != "cuda" and (not args.preflight_only or get_world_size() > 1):
         raise RuntimeError("ENU distributed training requires a CUDA GPU on each rank")
     work = Path(args.work_dir)
@@ -1004,7 +1021,7 @@ def _main(args, cleanup):
             raise FileExistsError(f"{work} already contains a checkpoint. Use --auto-resume or a new directory.")
         return None
 
-    auto_checkpoint = primary_result(prepare_work)
+    auto_checkpoint = primary(prepare_work)
     if auto_checkpoint is not None:
         args.resume, args.init_from, args.fresh = Path(auto_checkpoint), None, False
 
@@ -1014,9 +1031,6 @@ def _main(args, cleanup):
                 "batch", "update", "skipped", "epoch",
             })
 
-    config_path = Path(args.config)
-    config_text = config_path.read_text()
-    cfg = json.loads(config_text) if config_path.suffix.lower() == ".json" else yaml.safe_load(config_text)
     enu = cfg.get("pipeline") == "enu"
     if (args.stage or args.views or args.init_from) and not enu:
         raise ValueError("stage, views and initialization overrides require the ENU config")
@@ -1076,6 +1090,8 @@ def _main(args, cleanup):
         torch.manual_seed(seed)
         np.random.seed(seed)
         random.seed(seed)
+    if distributed and is_main_process():
+        print(f"[startup] Indexing training data at {args.data_root}", flush=True)
     if enu:
         from dataset.enu_dataset import prepare_enu_samples
 
@@ -1083,7 +1099,7 @@ def _main(args, cleanup):
         if data_cfg.get("min_footprint_iou") is not None:
             from dataset.enu_epoch_dataset import prepare_epoch_enu_samples
 
-            train_samples, val_samples, manifest = primary_result(
+            train_samples, val_samples, manifest = primary(
                 lambda: prepare_epoch_enu_samples(args.data_root, args.val_root, data_cfg, seed,
                                                   source_fingerprint=args.dataset_fingerprint or ("stat" if distributed else "sha256"))
             )
@@ -1103,6 +1119,9 @@ def _main(args, cleanup):
             print(f"Prepared {len(train_samples)} training and {len(val_samples)} validation samples in {work}", flush=True)
         return
 
+    if distributed and is_main_process():
+        print(f"[startup] Indexed {len(train_samples)} training scenes per epoch and {len(val_samples)} validation observations",
+              flush=True)
     if not torch.cuda.is_available():
         raise RuntimeError("training requires CUDA")
     precision = resolve_precision(device, args.precision) if distributed else "bf16"
@@ -1110,7 +1129,9 @@ def _main(args, cleanup):
         raise RuntimeError("Use --distributed --precision auto on GPUs without BF16 support")
     execution = {"version": 1, "world_size": get_world_size(), "precision": precision} if distributed else None
     weights = Path(args.omega_weights).expanduser().resolve(strict=True)
-    metadata = primary_result(lambda: run_metadata(weights))
+    if distributed and is_main_process():
+        print(f"[startup] Verifying frozen Omega weights at {weights}", flush=True)
+    metadata = primary(lambda: run_metadata(weights))
     manifest_key = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
     immutable = {"weight_sha256": metadata["weights_sha256"], "omega_commit": metadata["omega_commit"],
                  "data_manifest_sha256": manifest_key}
@@ -1148,6 +1169,8 @@ def _main(args, cleanup):
             saved_execution = state.get("distributed", {}).get("execution")
             if saved_execution != execution:
                 raise ValueError("resume requires the original trainer, world size and precision; use --init-from to start a new run")
+    if distributed and is_main_process():
+        print(f"[startup] Loading model with {precision} autocast", flush=True)
     if enu and stage3(cfg):
         from model.enu_stage3_reconstruction import ENUStage3Reconstructor
 
@@ -1209,10 +1232,10 @@ def _main(args, cleanup):
                 "state_tensors": len(model.omega.state_dict())})
 
     if (cfg["train"]["verify_omega_equivalence"] and state is None) or args.sanity_only:
-        primary_result(equivalence_probe)
+        primary(equivalence_probe)
     if args.sanity_only or args.eval_only:
         if val_samples:
-            primary_result(lambda: validate(model, val_samples, cfg, device, work,
+            primary(lambda: validate(model, val_samples, cfg, device, work,
                                             state["progress"]["step"] if state else 0, "evaluation",
                                             precision=precision))
         return
@@ -1239,7 +1262,7 @@ def _main(args, cleanup):
         if distributed:
             scaler.load_state_dict(state["distributed"]["scaler"])
             restore_rng_state(state["distributed"]["rng_by_rank"][runtime["rank"]], device)
-            primary_result(lambda: truncate_event_log(work / "events.jsonl", progress["cursor"], progress["step"],
+            primary(lambda: truncate_event_log(work / "events.jsonl", progress["cursor"], progress["step"],
                                                       byte_offset=state["distributed"].get("event_log_offset")))
         else:
             restore_rng_state(state["rng"])
@@ -1271,7 +1294,8 @@ def _main(args, cleanup):
             train_distributed(model, train_samples, optimizer, scheduler, cfg, device, progress, stop,
                               objective=run_objective, to_device=to_device, errors=_distributed_scene_errors,
                               checkpoint=checkpoint, record=record, precision=precision, scaler=scaler,
-                              workers=args.workers, monitor=monitor, validation=validation if val_samples else None)
+                              workers=args.workers, monitor=monitor, validation=validation if val_samples else None,
+                              control_group=control_group)
         else:
             if val_samples and not args.resume:
                 validate(model, val_samples, cfg, device, work, 0, "validation", monitor=monitor)
@@ -1279,7 +1303,9 @@ def _main(args, cleanup):
                   monitor=monitor)
 
 
+@elastic_record
 def main():
+    faulthandler.enable()
     try:
         with ExitStack() as cleanup:
             _main(parse_args(), cleanup)
