@@ -37,14 +37,14 @@ python -m pip install numpy==2.0.2 Shapely==2.0.6 rasterio==1.4.2 Pillow==11.0.0
 
 ### Ω 源码和权重
 
-在 Sat2World 旁准备官方 Ω 源码。当前已验收的 Ω 提交为 48b23c8ce72c9a8fcf987f0d7f43d8e4870759f6。训练 checkpoint 会核对 Ω 源码提交与冻结权重的 SHA-256。复用本地 checkpoint 时，优先搬运生成该 checkpoint 时使用的同一个权重文件。也可从官方模型页申请访问后下载 vggt_omega_1b_512.pt，并校验文件。 [Ω 源码](https://github.com/facebookresearch/vggt-omega) · [官方 1B-512 权重](https://huggingface.co/facebook/VGGT-Omega/blob/main/vggt_omega_1b_512.pt)
+在 Sat2World 旁准备官方 Ω 源码。当前已验收的 Ω 提交为 48b23c8ce72c9a8fcf987f0d7f43d8e4870759f6。训练 checkpoint 会核对 Ω 源码提交与冻结权重的 SHA-256。复用本地 checkpoint 时，将仓库根目录的 weights/ 目录单独复制到目标机的 Sat2World 根目录。训练入口默认使用其中的 weights/vggt_omega_1b_512.pt。也可从官方模型页申请访问后下载同名文件并校验。Ω 源码目录独立于该权重目录。 [Ω 源码](https://github.com/facebookresearch/vggt-omega) · [官方 1B-512 权重](https://huggingface.co/facebook/VGGT-Omega/blob/main/vggt_omega_1b_512.pt)
 
 ~~~bash
 git clone https://github.com/facebookresearch/vggt-omega.git /data/vggt-omega
 git -C /data/vggt-omega checkout --detach 48b23c8ce72c9a8fcf987f0d7f43d8e4870759f6
 cd /data/Sat2World
 export PYTHONPATH="$PWD:/data/vggt-omega"
-sha256sum /data/vggt-omega/weights/vggt_omega_1b_512.pt
+sha256sum weights/vggt_omega_1b_512.pt
 
 python - <<'PY_GPU'
 import torch
@@ -63,7 +63,14 @@ PY_GPU
 
 ### 全量数据与训练 checkpoint
 
-训练数据、冻结权重和已训练 checkpoint 单独传输。数据至少要有三张有效且可构造重叠裁块的视图。每组图像、DSM 和 RPC 对应且保持原生像素网格。例如场景 0 的视图 0 目录应包含：
+训练数据单独传输，复制本机的 weights/ 时保留以下相对路径。该目录及 sat2world_weights.zip 均由 Git 忽略。
+
+~~~text
+weights/vggt_omega_1b_512.pt
+weights/stage3_enu_ray_relative_normal_finetune_100ep/last.pt
+~~~
+
+数据至少要有三张有效且可构造重叠裁块的视图。每组图像、DSM 和 RPC 对应且保持原生像素网格。例如场景 0 的视图 0 目录应包含：
 
 ~~~text
 Sat2World_full/scene_0/view_0/image_0_0.tif
@@ -73,7 +80,7 @@ Sat2World_full/scene_0/view_0/rpc_0_0.txt
 
 在首次预检前确认正式数据的 DSM 与 RPC 高程基准一致。现有配置的 assumed_ellipsoidal_for_smoke 和 0 m 偏移来自样例。DSM 若为正高，按数据的高程基准完成转换后再训练。
 
-从阶段一启动时只提供冻结 Ω 权重。已有阶段二或阶段三模型时，用 --init-from 把相应 last.pt 作为新运行的权重初始化。迁移到全量数据或更换 GPU 数时使用独立工作目录。原作业精确续跑需要原数据清单、配置、精度和 GPU 数，这类恢复使用 --auto-resume。
+从阶段一启动时只提供冻结 Ω 权重。已有阶段二或阶段三模型时，用 --init-from 把相应 last.pt 作为新运行的权重初始化。示例中的 last.pt 来自单卡阶段三的第 600 次更新。单机多卡新运行从其继承模型权重，重新初始化优化器和调度器。迁移到全量数据或更换 GPU 数时使用独立工作目录。原作业精确续跑需要原数据清单、配置、精度和 GPU 数，这类恢复使用 --auto-resume。
 
 ## 启动说明
 
@@ -85,14 +92,13 @@ export PYTHONPATH="$PWD:/data/vggt-omega"
 export OMP_NUM_THREADS=2
 
 DATA_ROOT=/data/datasets/Sat2World_full
-OMEGA_WEIGHTS=/data/vggt-omega/weights/vggt_omega_1b_512.pt
-INIT_CHECKPOINT=/data/checkpoints/stage3/last.pt
+INIT_CHECKPOINT=weights/stage3_enu_ray_relative_normal_finetune_100ep/last.pt
 RUN_DIR=/data/runs/sat2world_stage3_full
 ~~~
 
 ### 启动训练
 
-以下使用当前可见设备中的 4 张 GPU。可先用 CUDA_VISIBLE_DEVICES 选择 GPU，--nproc-per-node 的值应与所选卡数一致。
+以下使用当前可见设备中的 4 张 GPU。自定义 Ω 基座路径时显式传入 --omega-weights。可先用 CUDA_VISIBLE_DEVICES 选择 GPU，--nproc-per-node 的值应与所选卡数一致。
 
 ~~~bash
 python -m torch.distributed.run \
@@ -101,7 +107,7 @@ python -m torch.distributed.run \
   --distributed --auto-resume --precision auto \
   --config default_configs/enu_stage3_normal_finetune_4090.yaml \
   --data-root "$DATA_ROOT" --all-scenes --crops-per-scene 2 \
-  --omega-weights "$OMEGA_WEIGHTS" --init-from "$INIT_CHECKPOINT" \
+  --init-from "$INIT_CHECKPOINT" \
   --workers 1 --accumulate-steps 1 --epochs 100 --work-dir "$RUN_DIR"
 ~~~
 

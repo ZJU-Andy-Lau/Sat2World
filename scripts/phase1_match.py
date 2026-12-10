@@ -37,7 +37,9 @@ def parse_args():
     parser.add_argument("--val-root")
     parser.add_argument("--merge-val-into-train", action="store_true",
                         help="Use --val-root as additional training data and disable validation")
-    parser.add_argument("--omega-weights", required=True)
+    parser.add_argument("--omega-weights", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "weights" / "vggt_omega_1b_512.pt",
+                        help="Frozen Omega weights (default: weights/vggt_omega_1b_512.pt under the repository root)")
     parser.add_argument("--work-dir", required=True)
     resume = parser.add_mutually_exclusive_group()
     resume.add_argument("--resume", type=Path)
