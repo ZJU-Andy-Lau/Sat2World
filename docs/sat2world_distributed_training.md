@@ -35,20 +35,17 @@ python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://downl
 python -m pip install numpy==2.0.2 Shapely==2.0.6 rasterio==1.4.2 Pillow==11.0.0 PyYAML==6.0.2 tensorboard==2.18.0
 ~~~
 
-### Ω 源码和权重
+### 仓库内的 Ω 源码与本地权重
 
-在 Sat2World 旁准备官方 Ω 源码。当前已验收的 Ω 提交为 48b23c8ce72c9a8fcf987f0d7f43d8e4870759f6。训练 checkpoint 会核对 Ω 源码提交与冻结权重的 SHA-256。复用本地 checkpoint 时，将仓库根目录的 weights/ 目录单独复制到目标机的 Sat2World 根目录。训练入口默认使用其中的 weights/vggt_omega_1b_512.pt。也可从官方模型页申请访问后下载同名文件并校验。Ω 源码目录独立于该权重目录。 [Ω 源码](https://github.com/facebookresearch/vggt-omega) · [官方 1B-512 权重](https://huggingface.co/facebook/VGGT-Omega/blob/main/vggt_omega_1b_512.pt)
+训练直接导入仓库内的 [third_party/vggt_omega](../third_party/vggt_omega)。源码取自 Ω 上游提交 48b23c8ce72c9a8fcf987f0d7f43d8e4870759f6，随 Sat2World 仓库一起部署。训练 checkpoint 会核对 Ω 源码提交与冻结权重的 SHA-256。复用本地 checkpoint 时，将仓库根目录的 weights/ 目录单独复制到目标机的 Sat2World 根目录。训练入口默认使用其中的 weights/vggt_omega_1b_512.pt。也可从官方模型页申请访问后下载同名文件并校验。 [Ω 上游源码](https://github.com/facebookresearch/vggt-omega) · [官方 1B-512 权重](https://huggingface.co/facebook/VGGT-Omega/blob/main/vggt_omega_1b_512.pt)
 
 ~~~bash
-git clone https://github.com/facebookresearch/vggt-omega.git /data/vggt-omega
-git -C /data/vggt-omega checkout --detach 48b23c8ce72c9a8fcf987f0d7f43d8e4870759f6
 cd /data/Sat2World
-export PYTHONPATH="$PWD:/data/vggt-omega"
 sha256sum weights/vggt_omega_1b_512.pt
 
 python - <<'PY_GPU'
 import torch
-from vggt_omega.models.aggregator import Aggregator
+from third_party.vggt_omega.models.aggregator import Aggregator
 from dataset.enu_epoch_dataset import EpochENUSampler
 from scripts.phase1_match import main
 
@@ -84,11 +81,10 @@ Sat2World_full/scene_0/view_0/rpc_0_0.txt
 
 ## 启动说明
 
-以下命令沿用阶段三法向微调配置。首次运行用阶段三或兼容的阶段二 checkpoint 初始化。恢复时复用同一配置、输入路径、工作目录和卡数。在训练机上填入代码、Ω 权重、全量数据、初始 checkpoint 和工作目录的实际路径。既有单卡环境能加载模型和数据时，直接使用同一个 Python 解释器。
+以下命令沿用阶段三法向微调配置。首次运行用阶段三或兼容的阶段二 checkpoint 初始化。恢复时复用同一配置、输入路径、工作目录和卡数。在训练机上填入 Sat2World、全量数据、初始 checkpoint 和工作目录的实际路径。既有单卡环境能加载模型和数据时，直接使用同一个 Python 解释器。
 
 ~~~bash
 cd /data/Sat2World
-export PYTHONPATH="$PWD:/data/vggt-omega"
 export OMP_NUM_THREADS=2
 
 DATA_ROOT=/data/datasets/Sat2World_full

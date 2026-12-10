@@ -1,6 +1,5 @@
 """Coordinate, camera and adapter regression checks for the ENU pipeline."""
 
-import importlib.util
 import unittest
 
 import torch
@@ -56,7 +55,6 @@ class ENUGeometryTest(unittest.TestCase):
         torch.testing.assert_close(points, initial, atol=1e-10, rtol=0)
         self.assertLess(float(errors.max()), 1e-9)
 
-    @unittest.skipUnless(importlib.util.find_spec("vggt_omega"), "optional VGGT-Omega package unavailable")
     def test_stage_three_rpc_inverse_uses_corrected_pixels_and_implicit_height_gradient(self):
         from model.enu_stage3_reconstruction import unproject_surface
 
@@ -70,7 +68,6 @@ class ENUGeometryTest(unittest.TestCase):
         torch.testing.assert_close(actual, point[:, :2], atol=1e-8, rtol=0.)
         torch.autograd.gradcheck(lambda z: unproject_surface(cam, pixel, z, matrix)[0], (u,))
 
-    @unittest.skipUnless(importlib.util.find_spec("vggt_omega"), "optional VGGT-Omega package unavailable")
     def test_stage_three_multiview_plane_and_empty_support(self):
         from loss.enu_stage3_objective import cross_view_residuals, residual_stats, self_reprojection
         from loss.phase1_labels import UNKNOWN, VISIBLE
@@ -110,7 +107,6 @@ class ENUGeometryTest(unittest.TestCase):
         xyz, xyz_ok, px, px_ok, _ = cross_view_residuals(surface, labels, [(0, 1)], centers, 4)
         self.assertEqual(float(residual_stats(xyz, xyz_ok)[0] + residual_stats(px, px_ok)[0]), 0.)
 
-    @unittest.skipUnless(importlib.util.find_spec("vggt_omega"), "optional VGGT-Omega package unavailable")
     def test_ray_relative_height_uses_valid_layers_from_each_scene(self):
         from model.enu_stage3_reconstruction import ray_height_coordinates
 
@@ -530,10 +526,9 @@ class ENUGeometryTest(unittest.TestCase):
             self.assertGreater(float(grad.norm()), 0.0)
 
 
-@unittest.skipUnless(importlib.util.find_spec("vggt_omega"), "optional VGGT-Ω package")
 class ENUModelTest(unittest.TestCase):
     def test_lora_preserves_fused_k_bias_and_initial_output(self):
-        from vggt_omega.models.layers.attention import LinearKMaskedBias
+        from third_party.vggt_omega.models.layers.attention import LinearKMaskedBias
         from model.enu_matcher import LoRALinear
 
         torch.manual_seed(5)

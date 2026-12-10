@@ -7,9 +7,8 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
-from vggt_omega.models.aggregator import Aggregator, slice_expand_and_flatten
-
 from geometry.phase1_geometry import GRID, PATCH, SIZE, patch_centers
+from third_party.vggt_omega.models.aggregator import Aggregator, slice_expand_and_flatten
 
 
 class MatchAggregator(Aggregator):

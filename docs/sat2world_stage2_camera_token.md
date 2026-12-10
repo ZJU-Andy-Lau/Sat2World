@@ -69,13 +69,12 @@ JAX 示例当前仍按首视图的真值 DSM 低分位数确定 ENU 原点高程
 
 ```bash
 cd '/media/andylau/新加卷/Sat2World'
-export PYTHONPATH="$PWD:/media/andylau/新加卷/vggt-omega${PYTHONPATH:+:$PYTHONPATH}"
 OMP_NUM_THREADS=4 /home/andylau/anaconda3/envs/geo/bin/python -u -m scripts.phase1_match \
   --config default_configs/enu_stage2_full_4090.yaml \
   --data-root data/jax_data/verified_train_val/Sat2World_train \
   --val-root data/jax_data/verified_train_val/Sat2World_val \
   --merge-val-into-train \
-  --omega-weights '/media/andylau/新加卷/vggt-omega/weights/vggt_omega_1b_512.pt' \
+  --omega-weights weights/vggt_omega_1b_512.pt \
   --init-from work_dirs/stage1_1000ep/last.pt \
   --work-dir work_dirs/stage2_native_rgb_rpc_refit_train --epochs 5000
 ```

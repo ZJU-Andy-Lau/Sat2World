@@ -57,13 +57,12 @@
 
 ~~~bash
 cd '/media/andylau/新加卷/Sat2World'
-export PYTHONPATH="$PWD:/media/andylau/新加卷/vggt-omega${PYTHONPATH:+:$PYTHONPATH}"
 OMP_NUM_THREADS=4 /home/andylau/anaconda3/envs/geo/bin/python -u -m scripts.phase1_match \
   --config default_configs/enu_stage2_full_4090.yaml \
   --data-root data/jax_data/verified_train_val/Sat2World_train \
   --val-root data/jax_data/verified_train_val/Sat2World_val \
   --merge-val-into-train \
-  --omega-weights '/media/andylau/新加卷/vggt-omega/weights/vggt_omega_1b_512.pt' \
+  --omega-weights weights/vggt_omega_1b_512.pt \
   --fresh --epochs 5000 --work-dir work_dirs/stage2_cross_view_single_obs_fresh_5000ep
 ~~~
 

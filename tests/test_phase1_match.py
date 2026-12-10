@@ -104,7 +104,6 @@ class Phase1GeometryTest(unittest.TestCase):
         torch.testing.assert_close(truth["target_px"][1], torch.tensor([19.5, 119.5]))
 
 
-@unittest.skipUnless(importlib.util.find_spec("vggt_omega"), "optional VGGT-Omega package unavailable")
 class Phase1HeadTest(unittest.TestCase):
     def test_match_error_uses_network_prediction_before_confidence_and_teacher(self):
         from loss.phase1_objective import matching_objective

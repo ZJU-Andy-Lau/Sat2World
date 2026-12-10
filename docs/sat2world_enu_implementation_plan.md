@@ -187,8 +187,8 @@ $$
 配置使用 `default_configs/enu_train_4090.yaml`。在仓库根目录运行下例。选择新运行目录可完整复跑两个阶段，换成实际运行目录与对应的检查点可重载评价。设置 `--views 2` 或 `--views 4` 可重复对应档位。离线拟合可先用 `--preflight-only` 生成，RPC 通过独立缓存供两阶段和后续验证共用。
 
 ```bash
-stage_python='/media/andylau/新加卷/vggt-omega/.venv-vggt-omega/bin/python'
-stage_weights='/media/andylau/新加卷/vggt-omega/weights/vggt_omega_1b_512.pt'
+stage_python=python
+stage_weights=weights/vggt_omega_1b_512.pt
 stage_data='data/jax_data/verified_train_val'
 stage_common=(--config default_configs/enu_train_4090.yaml
   --data-root "$stage_data/Sat2World_train" --val-root "$stage_data/Sat2World_val"
@@ -220,15 +220,14 @@ TensorBoard 路径是运行目录里的 `tensorboard/`，图像标签为 `matche
 
 ### 9.2 启动命令
 
-在仓库根目录执行。此配置实测使用本机 `geo` 环境的 CUDA PyTorch 及 TensorBoard，并由 `PYTHONPATH` 加载同一台机器上的 Ω checkout。
+在仓库根目录执行。此配置实测使用本机的 CUDA PyTorch 及 TensorBoard，训练入口直接加载仓库内的 Ω 源码。
 
 ```bash
-PYTHONPATH='/media/andylau/新加卷/vggt-omega' \
 /home/andylau/anaconda3/envs/geo/bin/python -u -m scripts.phase1_match \
   --config default_configs/enu_stage1_full_4090.yaml \
   --data-root data/jax_data/verified_train_val/Sat2World_train \
   --val-root data/jax_data/verified_train_val/Sat2World_val \
-  --omega-weights '/media/andylau/新加卷/vggt-omega/weights/vggt_omega_1b_512.pt' \
+  --omega-weights weights/vggt_omega_1b_512.pt \
   --work-dir work_dirs/enu_stage1_full
 ```
 

@@ -13,7 +13,7 @@
 | 旧 RPC 特征为按视图的九层、30 维归一经纬度。现有标签函数先过滤界外点，缺少目标高程一致性与三态可见性 | 复用已有 RPC 投影、TIFF 和 patch 中心工具。为阶段一增加 ENU 七层 raymap 与三态标签接口 |
 | 通用训练器以 epoch 停止。验证和保存在 micro-step 上检查同一全局步数，跳过异常批次时会打断累积。通用 optimizer 的 `"backbone" or "encoder" in name` 恒真 | 阶段一使用小型单卡循环，以成功 optimizer 更新为唯一时钟。复用 RNG 快照和恢复约定，显式按模块列出参数组 |
 | 本机 GPU 为 RTX 4090 D，24564 MiB。现有 Ω venv 能使用 Torch 2.8.0+cu126、BF16，已有 NumPy 1.26.4 和 tifffile，缺少 rasterio、TensorBoard | 首轮直接复用现有 Ω venv。数据读取保留 tifffile 回退，指标落盘 JSON。用实际训练峰值确定可用余量 |
-| 本地 Ω checkout 为 `48b23c8ce72c9a8fcf987f0d7f43d8e4870759f6`。权重聚合器 1,283 个张量，键名、形状全匹配，907,918,336 个参数，原存储 float32 | 只抽取 `aggregator.` 前缀并严格加载。权重路径由 CLI 指定；本地文件名为 `vggt_omega_1b_512.pt`，SHA-256 为 `c02da418b18bb01d0392598d3f6147366bcde1bb70fd08a5e3bf7925b0667934` |
+| 仓库内 Ω 运行时源码的上游提交为 `48b23c8ce72c9a8fcf987f0d7f43d8e4870759f6`。权重聚合器 1,283 个张量，键名、形状全匹配，907,918,336 个参数，原存储 float32 | 只抽取 `aggregator.` 前缀并严格加载。权重路径由 CLI 指定；本地文件名为 `vggt_omega_1b_512.pt`，SHA-256 为 `c02da418b18bb01d0392598d3f6147366bcde1bb70fd08a5e3bf7925b0667934` |
 | `data/train_tmp` 可读的三个样例场景共 51 视，RGB 与高度均为原生 2048×2048；观察时 JAX 完整包仍在传输 | 优先用用户指定的 JAX 解包数据实跑。已有三个场景可先排查接口和验证启动，记录真实数据根与地理划分。单份高程 TIFF 未声明垂直基准，正式质量报告需要数据来源证明 |
 
 [旧入口](../scripts/early_pretrain.py) [旧目标](../loss/early_pretrain_objective.py) [旧匹配头](../model/early_heads.py) [数据集](../dataset/rpc_scene_dataset.py) [数据读取](../dataset/io.py) [标签函数](../loss/correspondence_utils.py) [通用训练器](../engine/trainer.py)
@@ -100,11 +100,11 @@
 
 ### 7.3 复跑与产物
 
-在仓库根目录执行。已有 JAX 划分时用 `--val-root` 指定验证根。以下路径使用本机已验证的 Ω 环境与权重，新实验使用独立输出目录。
+在仓库根目录执行。已有 JAX 划分时用 `--val-root` 指定验证根。先激活带 CUDA PyTorch 的训练环境，将 Ω 权重放在仓库的 weights/ 目录，新实验使用独立输出目录。
 
 ```bash
-stage1_python='/media/andylau/新加卷/vggt-omega/.venv-vggt-omega/bin/python'
-stage1_weights='/media/andylau/新加卷/vggt-omega/weights/vggt_omega_1b_512.pt'
+stage1_python=python
+stage1_weights=weights/vggt_omega_1b_512.pt
 stage1_data='data/jax_data/verified_sample/Sat2World_val'
 stage1_run='work_dirs/phase1_local_run'
 

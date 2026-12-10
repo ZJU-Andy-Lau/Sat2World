@@ -13,7 +13,6 @@ import math
 import os
 from pathlib import Path
 import random
-import subprocess
 import tempfile
 import time
 
@@ -28,6 +27,7 @@ from engine.enu_ddp import (amp_context, check_single_node, grad_scaler, primary
                             train_distributed, truncate_event_log)
 from loss.phase1_objective import MatchStatistics, matching_objective
 from model.phase1_matcher import Phase1Matcher
+from third_party import vggt_omega
 
 
 def parse_args():
@@ -338,14 +338,8 @@ def run_metadata(weights):
     with weights.open("rb") as stream:
         for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
             digest.update(chunk)
-    import vggt_omega
-
     package = Path(vggt_omega.__file__).resolve()
-    try:
-        commit = subprocess.check_output(["git", "-C", str(package.parent), "rev-parse", "HEAD"],
-                                         text=True, stderr=subprocess.DEVNULL).strip()
-    except (OSError, subprocess.CalledProcessError):
-        commit = None
+    commit = (package.parent / "UPSTREAM_COMMIT").read_text(encoding="ascii").strip()
     return {"weights": str(weights), "weights_sha256": digest.hexdigest(), "omega_package": str(package),
             "omega_commit": commit, "torch": str(torch.__version__)}
 

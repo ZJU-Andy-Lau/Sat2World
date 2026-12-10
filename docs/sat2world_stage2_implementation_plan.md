@@ -112,7 +112,6 @@
 从 Sat2World 根目录执行。默认配置为每组 3–5 视、每 epoch 24 个训练 batch、梯度累积 4 次、训练 30 个 epoch。每个 epoch 验证 12 个样例。以下命令开启一次 5000 轮的独立运行。
 
 ```bash
-export PYTHONPATH='/media/andylau/新加卷/vggt-omega'
 stage2_python=/home/andylau/anaconda3/envs/geo/bin/python
 stage2_work=work_dirs/enu_stage2_ground_height_5000ep
 stage2_args=(
@@ -120,7 +119,7 @@ stage2_args=(
   --epochs 5000
   --data-root data/jax_data/verified_train_val/Sat2World_train
   --val-root data/jax_data/verified_train_val/Sat2World_val
-  --omega-weights '/media/andylau/新加卷/vggt-omega/weights/vggt_omega_1b_512.pt'
+  --omega-weights weights/vggt_omega_1b_512.pt
   --work-dir "$stage2_work"
 )
 "$stage2_python" -u -m scripts.phase1_match "${stage2_args[@]}" \

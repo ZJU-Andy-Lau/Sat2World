@@ -52,7 +52,6 @@ D 仅在纯 RPC 路径的目标正投影使用 `stopgrad(A)+g(A-stopgrad(A))`，
 短训配置与产物位于 `work_dirs/stage3_rpc_supervision_accept`。短训共享几何预热 8 次更新，D 的仿射梯度预热为 2 次更新，随后 3 次线性爬升，以便验收时观察完整开关行为。计划预算使用 12 epoch，实际只跑前 12 次优化器更新。每组 48 个场景覆盖 3、4、5 视。两份 JAX 样例数据在训练时合并。回放使用训练未访问的 epoch 21、29 的裁块与独立扰动，每种视图数各四组，与全量独立场景评估属于不同口径。
 
 ~~~bash
-export PYTHONPATH="$PWD:/media/andylau/新加卷/vggt-omega"
 stage3_experiment=work_dirs/stage3_rpc_supervision_accept
 stage3_variant=B
 OMP_NUM_THREADS=4 /home/andylau/anaconda3/envs/geo/bin/python -u -m scripts.phase1_match \
@@ -60,7 +59,7 @@ OMP_NUM_THREADS=4 /home/andylau/anaconda3/envs/geo/bin/python -u -m scripts.phas
   --data-root data/jax_data/verified_train_val/Sat2World_train \
   --val-root data/jax_data/verified_train_val/Sat2World_val \
   --merge-val-into-train \
-  --omega-weights ../vggt-omega/weights/vggt_omega_1b_512.pt \
+  --omega-weights weights/vggt_omega_1b_512.pt \
   --init-from "$stage3_experiment/stage2_snapshot.pt" \
   --epochs 12 --max-updates 12 \
   --work-dir "work_dirs/stage3_rpc_supervision_reproduce_$stage3_variant"
