@@ -28,6 +28,7 @@ from engine.checkpoint import capture_rng_state, restore_rng_state
 from engine.distributed import get_world_size, init_distributed, is_main_process, seed_everything
 from engine.enu_ddp import (amp_context, check_single_node, cpu_control_group, grad_scaler,
                             primary_result, resolve_precision, train_distributed, truncate_event_log)
+from engine.phase1_logging import format_batch_line
 from loss.phase1_objective import MatchStatistics, matching_objective
 from model.phase1_matcher import Phase1Matcher
 from third_party import vggt_omega
@@ -669,38 +670,6 @@ def _assert_gradient_paths(model, groups, cfg):
         raise RuntimeError(f"training loss failed to reach required parameter groups {required}: {groups}")
 
 
-def _duration(seconds):
-    minutes, sec = divmod(round(seconds), 60)
-    hours, minute = divmod(minutes, 60)
-    days, hour = divmod(hours, 24)
-    clock = f"{hour:02d}:{minute:02d}:{sec:02d}"
-    return f"{days}d{clock}" if days else clock
-
-
-def _print_batch(event, epochs, geometry_stage):
-    def metric(value, unit=""):
-        return "-" if value is None else f"{value:.3g}{unit}"
-
-    errors, loss = event["errors"], event["loss"]
-    geometry = ""
-    if geometry_stage:
-        geometry = f"A={metric(errors.get('affine_error_px'), 'px')} "
-        if "affine_identity_px" in errors:
-            geometry += f"I={metric(errors['affine_identity_px'], 'px')} "
-            if "affine_delta_px" in errors:
-                geometry += f"D={metric(errors['affine_delta_px'], 'px')} "
-        if "height_error_m" in errors or "affine_identity_px" not in errors:
-            geometry += (f"H={metric(errors.get('height_error_m'), 'm')} "
-                         f"XY={metric(errors.get('xy_error_m'), 'm')} 3D={metric(errors.get('3d_error_m'), 'm')} ")
-            if "cross_reprojection_px" in errors:
-                geometry += f"R={metric(errors['cross_reprojection_px'], 'px')} "
-    print(f"E{event['epoch']:04d}/{epochs} B{event['batch']:02d}/{event['batches_per_epoch']} "
-          f"V{len(event['views'])} L={metric(loss.get('total'))} M={metric(errors.get('match_error_px'), 'px')} "
-          f"{geometry}"
-          f"T={_duration(event['elapsed_seconds'])} ETA={_duration(event['eta_seconds'])}"
-          + (f" [{event['status']}]" if event["status"] != "ok" else ""), flush=True)
-
-
 def _geometry_errors(cfg, extra):
     errors = {}
     if cfg.get("training_stage") != "geometry":
@@ -878,7 +847,7 @@ def train(model, train_samples, val_samples, optimizer, scheduler, cfg, immutabl
                     if "affine_augmentation" in meta:
                         event.update(affine_augmentation=meta["affine_augmentation"],
                                      affine_crop_retries=meta.get("affine_crop_retries", 0))
-                    _print_batch(event, epochs, geometry_stage)
+                    print(format_batch_line(event, epochs, geometry_stage), flush=True)
                 record(event)
             if monitor:
                 monitor.scalars("train/batch/loss", batch_losses, cursor+1)

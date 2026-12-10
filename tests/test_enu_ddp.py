@@ -174,6 +174,12 @@ class DistributedENUTest(unittest.TestCase):
             events = [json.loads(line) for line in (root / "restarted.jsonl").read_text().splitlines()]
             self.assertEqual([row["cursor"] for row in events if row["event"] == "batch"], list(range(1, 15)))
             self.assertEqual([row["samples"] for row in events if row["event"] == "update"], [4, 3, 4, 3])
+            for row in events:
+                if row["event"] == "batch":
+                    self.assertGreaterEqual(row["input_wait_seconds"], 0.)
+                if row["event"] == "update":
+                    self.assertGreaterEqual(row["max_input_wait_seconds"], 0.)
+                    self.assertGreaterEqual(row["report_sync_seconds"], 0.)
             self.assertEqual([row["cursor"] for row in events if row["event"] == "interrupted"], [])
             # The interruption record was written after the committed byte offset.
             overflow = [json.loads(line) for line in (root / "overflow.jsonl").read_text().splitlines()]

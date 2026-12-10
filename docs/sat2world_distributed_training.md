@@ -22,7 +22,7 @@
 
 1. **场景分片。** [在线 ENU 采样器](../dataset/enu_epoch_dataset.py) 为全局样本生成裁块、首视图、扰动、局部 ENU 和重拟合 RPC。每轮按相同种子打乱全局 slot。进程按全局游标和 rank 取自己的样本，--workers 控制每个 rank 的有限 CPU 预取线程数。预取只准备样本，训练游标在更新边界推进。恢复时可从同一游标重新生成对应输入。
 2. **梯度同步。** [分布式训练循环](../engine/enu_ddp.py) 将原有 objective 包装在 DDP 的 forward 内，注意力和几何解码都经过这一入口。一次有效更新最多是「GPU 数 × --accumulate-steps」个场景。每卡每微步一个场景，前几个微步用 no_sync，最后一次反向同步。轮尾不足一组卡时，空 rank 用零权重占位参与同步。若这个更新有 N 个真实场景，真实样本的本地损失乘以 world_size/N，再由 DDP 求平均，梯度等于对这 N 个场景取平均。一个 rank 遇到非有限损失或梯度时，各 rank 一起决定跳过该更新，调度器只在实际更新时前进。
-3. **日志。** rank 0 在 events.jsonl 中写所有真实场景和全局更新，终端每次更新打印均值误差。TensorBoard 记录损失、误差、有效支持、学习率与跨 rank 峰值显存，且每轮首微步输出 rank 0 场景的匹配、仿射和适用的 ENU 可视化。
+3. **日志。** rank 0 在 events.jsonl 中写所有真实场景和全局更新，终端沿用单卡的紧凑格式。每次全局更新打印一行，B 显示这次覆盖的轮内裁块编号或区间，V 显示各裁块视图数的最小值和最大值，U 是成功更新次数。I 是单位仿射的格网误差，R 是跨视重投影误差。TensorBoard 记录损失、误差、有效支持、学习率与跨 rank 峰值显存，且每轮首微步输出 rank 0 场景的匹配、仿射和适用的 ENU 可视化。
 4. **checkpoint。** [训练入口](../scripts/phase1_match.py) 在启动时、配置的更新间隔、轮末和可处理的退出信号处提交 last.pt。写入同一目录的临时文件并同步，再原子替换。checkpoint 包含全部可训练参数、固定 Ω 权重指纹、AdamW、调度器、FP16 GradScaler、全局游标、当前轮的指标累加器和每个 rank 的 Python/NumPy/Torch/CUDA 随机状态。本机目录锁避免两个作业同时写入同一工作目录。
 5. **一键恢复。** 启动时使用 --auto-resume。目录中已有 last.pt 时，从它恢复完整状态，覆盖首次运行的初始化选项。JSONL 按上次提交时保存的字节位置回滚，TensorBoard 隐藏同游标之后的未提交事件并继续写入。中途被杀时，未提交的更新按原样本和扰动重做。GPU 数、精度、训练配置、数据指纹与 Ω 权重必须匹配。更换 GPU 数或训练目标时，用独立目录与 --init-from 继承权重开启新运行。 [torchrun 的故障恢复与重启参数](https://docs.pytorch.org/docs/2.3/elastic/run.html)
 
@@ -141,6 +141,8 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 阶段三法向配置的文件名为 default_configs/enu_stage3_normal_finetune_4090.yaml。配置文件的存在性和格式在启动分布式通信前检查。torchrun 报 exitcode -11 表示某个进程收到了 SIGSEGV，应结合该进程更早的日志定位。其他进程收到的 SIGTERM 是退出收尾。
 
 可在新工作目录先用 --workers 0 --max-updates 2，启动器用 --max-restarts=0，并在命令前设置 PYTHONFAULTHANDLER=1 NCCL_DEBUG=INFO。启动日志标出通信、数据索引、权重核验和 DDP 参数同步的边界。通过两次更新以后，可逐步调高预取线程数，再运行完整预算。 [NCCL 官方故障排查](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html)
+
+测速时可保持同一配置，分别用 --workers 0、2 或 4 跑相同长度的短作业。--workers 是每个 rank 的预取线程数。对比跨过首批启动和可视化后的更新中位耗时。TensorBoard 的 train/update/runtime/max_input_wait_seconds 记录一次更新内最慢 rank 等待输入的累计时间，report_sync_seconds 记录 rank 0 等待各 rank 汇总日志的时间，两项也写入 events.jsonl。开启预取后，已与 GPU 重叠的准备时间会从输入等待中消失。更新耗时包含裁块等待、前后向和同步，checkpoint 写盘发生在打印之后。
 
 如果仍在 NCCL 初始化或参数同步处崩溃，可在同一环境运行这个独立四卡通信探针。预期每个 rank 打印 4.0。
 

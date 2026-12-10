@@ -18,6 +18,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from engine.checkpoint import capture_rng_state
 from engine.distributed import get_rank, get_world_size, is_main_process
+from engine.phase1_logging import format_batch_line
 
 
 def check_single_node(world_size):
@@ -227,12 +228,13 @@ def _finite_values(values):
             if isinstance(value, (int, float)) and math.isfinite(value)}
 
 
-def _scene_report(cursor, sample, finite, loss, report, errors, cfg):
+def _scene_report(cursor, sample, finite, loss, report, errors, cfg, input_wait):
     components, support, stats, _, extra = report
     meta = sample["metadata"]
     return {
         "event": "batch", "cursor": cursor + 1, "rank": get_rank(), "scene": meta["scene"],
         "crop": meta["crop_index"], "views": meta["view_ids"], "status": "ok" if finite else "nonfinite_loss",
+        "input_wait_seconds": input_wait,
         "loss": _finite_values({"total": float(loss.detach()), **{k: float(v) for k, v in components.items()}}),
         "supports": dict(support), "errors": _finite_values(errors(cfg, stats, extra)),
         **{key: meta[key] for key in ("windows", "input_height_m", "view_pixel_shifts_px") if key in meta},
@@ -248,10 +250,12 @@ def _average(records, field):
     return {key: total / counts[key] for key, total in totals.items()}
 
 
-def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, monitor, record):
-    active = sorted((row for rank, _ in rows for row in rank), key=lambda row: row["cursor"])
-    peaks = [peak for _, peak in rows if peak is not None]
-    runtime = {"seconds": elapsed, "gradient_norm": norm}
+def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, monitor, record,
+                  *, geometry_stage, report_sync_seconds):
+    active = sorted((row for reports, _, _ in rows for row in reports), key=lambda row: row["cursor"])
+    peaks = [peak for _, peak, _ in rows if peak is not None]
+    runtime = {"seconds": elapsed, "gradient_norm": norm, "report_sync_seconds": report_sync_seconds,
+               "max_input_wait_seconds": max(input_wait for _, _, input_wait in rows)}
     runtime["elapsed_seconds"] = progress.get("elapsed_seconds", 0.)
     runtime["eta_seconds"] = runtime["elapsed_seconds"] * (crops * epochs - progress["cursor"]) / progress["cursor"]
     if peaks:
@@ -268,7 +272,7 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
     for item in active:
         support.update(item["supports"])
     event = {"event": "update" if valid else "skipped", "step": progress["step"], "cursor": progress["cursor"],
-             "epoch": epoch, "samples": len(active), "seconds": elapsed, "loss": loss, "errors": errors,
+             "epoch": epoch, "samples": len(active), "loss": loss, "errors": errors,
              "supports": dict(support), "learning_rates": rates, **runtime}
     record(event)
 
@@ -280,14 +284,10 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
                     count, total = sums.get(key, (0, 0.))
                     sums[key] = (count + 1, total + value)
 
-    def fmt(key, unit=""):
-        return f"{errors[key]:.3g}{unit}" if key in errors else "-"
-
-    print(f"E{epoch}/{epochs} U{progress['step']} samples={len(active)} L={loss.get('total', math.nan):.4g} "
-          f"M={fmt('match_error_px', 'px')} A={fmt('affine_error_px', 'px')} H={fmt('height_error_m', 'm')} "
-          f"XY={fmt('xy_error_m', 'm')} 3D={fmt('3d_error_m', 'm')} {elapsed:.2f}s "
-          f"T={runtime['elapsed_seconds']/3600:.2f}h ETA={runtime['eta_seconds']/3600:.2f}h"
-          + ("" if valid else " [skipped]"), flush=True)
+    console = {**event, "batch": active[-1]["batch"], "batches_per_epoch": crops,
+               "status": "ok" if valid else "skipped"}
+    print(format_batch_line(console, epochs, geometry_stage, first_batch=active[0]["batch"],
+                            view_counts=[len(row["views"]) for row in active], update=event["step"]), flush=True)
     if monitor:
         for name, values in (("loss", loss), ("error", errors), ("support", support), ("lr", rates),
                              ("runtime", runtime)):
@@ -346,6 +346,7 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                 rounds = math.ceil(count / world)
                 reports = []
                 invalid, local_support = False, 0
+                input_wait = 0.
                 rates = {group["name"]: group["lr"] for group in optimizer.param_groups}
                 optimizer.zero_grad(set_to_none=True)
                 ddp.train()
@@ -353,7 +354,10 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                     rank_offset = micro * world + get_rank()
                     active = rank_offset < count
                     cursor = base + min(rank_offset, count - 1)
+                    input_start = time.perf_counter()
                     sample = next(data)
+                    sample_wait = time.perf_counter() - input_start
+                    input_wait += sample_wait
                     preview = bool(monitor and active and position == 0 and micro == 0)
                     inputs, labels = to_device(sample, device)
                     generator = torch.Generator().manual_seed(cfg["seed"] + 25007 + cursor)
@@ -367,7 +371,8 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                         finite = bool(torch.isfinite(loss.detach()))
                         invalid |= not finite
                         local_support += forward.report[1].get("coarse", 0)
-                        reports.append(_scene_report(cursor, sample, finite, loss, forward.report, errors, cfg))
+                        reports.append(_scene_report(cursor, sample, finite, loss, forward.report, errors, cfg,
+                                                     sample_wait))
                         if preview and finite:
                             _, _, _, examples, extra = forward.report
                             monitor.preview(sample, examples, epoch + 1, cursor + 1)
@@ -393,10 +398,14 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                 if device.type == "cuda":
                     peak = (torch.cuda.max_memory_allocated(device) / 2**20,
                             torch.cuda.max_memory_reserved(device) / 2**20)
-                rows = _gather_primary((reports, peak), control_group)
+                report_start = time.perf_counter()
+                rows = _gather_primary((reports, peak, input_wait), control_group)
                 if is_main_process():
+                    report_end = time.perf_counter()
                     _rank0_report(rows, valid, norm if math.isfinite(norm) else None, rates, progress, crops, epochs,
-                                  time.perf_counter() - start, monitor, record)
+                                  report_end - start, monitor, record,
+                                  geometry_stage=cfg.get("training_stage") == "geometry",
+                                  report_sync_seconds=report_end - report_start)
                 if progress["consecutive_skips"] >= 16:
                     raise FloatingPointError("16 consecutive distributed updates had nonfinite gradients or no matching support")
                 epoch_done = progress["cursor"] % crops == 0

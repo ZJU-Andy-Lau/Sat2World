@@ -10,6 +10,7 @@ import torch
 
 from dataset.enu_epoch_dataset import prepare_epoch_enu_samples
 from dataset.io import load_or_build_scene_index
+from engine.phase1_logging import format_batch_line
 from scripts import phase1_match as trainer
 
 
@@ -30,6 +31,19 @@ class TinyMatcher(torch.nn.Module):
 
 
 class PhaseOneEpochTest(unittest.TestCase):
+    def test_console_format_preserves_geometry_metrics_in_single_and_ddp_training(self):
+        event = {"epoch": 100, "batch": 24, "batches_per_epoch": 24, "views": [0, 1, 2],
+                 "loss": {"total": 9.79}, "elapsed_seconds": 4534, "eta_seconds": 0,
+                 "status": "ok", "errors": {"match_error_px": 6.38, "affine_error_px": 2.05,
+                     "affine_identity_px": 3.14, "height_error_m": 2.05, "xy_error_m": .766,
+                     "3d_error_m": 2.25, "cross_reprojection_px": 2.86}}
+        metrics = "L=9.79 M=6.38px A=2.05px I=3.14px H=2.05m XY=0.766m 3D=2.25m R=2.86px"
+        self.assertEqual(format_batch_line(event, 100, True),
+                         f"E0100/100 B24/24 V3 {metrics} T=01:15:34 ETA=00:00:00")
+        event.update(epoch=1, batch=8, batches_per_epoch=500, status="skipped", seconds=11.07)
+        self.assertEqual(format_batch_line(event, 1000, True, first_batch=5, view_counts=[3, 4, 5], update=1),
+                         f"E0001/1000 B005-008/500 V3-5 U1 {metrics} dt=11.07s T=01:15:34 ETA=00:00:00 [skipped]")
+
     def test_all_scenes_uses_persistent_index_and_budget_after_exclusions(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "data"
