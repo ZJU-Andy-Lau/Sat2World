@@ -7,7 +7,7 @@ import torch
 from engine.stage4_selection import select_render_checkpoint
 from geometry.enu_rpc import CropCamera
 from loss.enu_stage4_objective import photo_objective
-from model.enu_stage4_gaussians import ENUGaussianModel, gaussian_rgb, scale_render_gradient
+from model.enu_stage4_gaussians import ENUGaussianModel, LocalGaussianDecoder, gaussian_rgb, scale_render_gradient
 from render.enu_gaussian_io import export_field, load_render_export
 from render.enu_gaussians import fit_render_camera, given_pinhole, render_gaussians
 from scripts.stage4_3dgs import clip_training_gradients
@@ -46,6 +46,7 @@ class Stage4Test(unittest.TestCase):
         torch.nn.Module.__init__(model)
         model.gaussian = torch.nn.Linear(52, 11, bias=False)
         model.appearance = torch.nn.Linear(3, 3, bias=False)
+        model.local_decoder = None
         with torch.no_grad():
             model.gaussian.weight.fill_(.05)
             model.appearance.weight.fill_(.2)
@@ -88,6 +89,42 @@ class Stage4Test(unittest.TestCase):
         changed = deepcopy(candidate)
         changed["targets"][1]["geometry_mask_sha256"] = "same count, different pixels"
         self.assertFalse(select_render_checkpoint(reference, changed, opts)["accepted"])
+
+    def test_fine_rgb_refines_colors_and_shapes_without_shallow_feature_gradients(self):
+        torch.manual_seed(21)
+        model = ENUGaussianModel.__new__(ENUGaussianModel)
+        torch.nn.Module.__init__(model)
+        model.gaussian = torch.nn.Linear(52, 11)
+        model.appearance = torch.nn.Linear(3, 3)
+        model.local_decoder = None
+        row, col = torch.meshgrid(torch.arange(4.), torch.arange(4.), indexing="ij")
+        points = torch.stack((col, row, torch.zeros_like(row)), dim=-1)[None].requires_grad_()
+        features = torch.zeros((1, 48, 4, 4), requires_grad=True)
+        local = torch.randn((1, 64, 4, 4), requires_grad=True)
+        inputs = {"images": torch.full((1, 1, 3, 4, 4), .5)}
+        surface = {"points": points, "valid": torch.ones((1, 4, 4), dtype=torch.bool),
+                   "features": features, "local_rgb_features": local}
+        options = dict(center="final", max_gaussians=16, color_limit=.04, feature_grad_gain=0., center_grad_gain=.1)
+        reference, _ = model.predict_field(inputs, surface, [0], options)
+        model.local_decoder = LocalGaussianDecoder()
+        initial, _ = model.predict_field(inputs, surface, [0], options)
+        for name in reference:
+            torch.testing.assert_close(initial[name], reference[name], atol=0, rtol=0)
+        with torch.no_grad():
+            model.local_decoder.color.weight.fill_(.1)
+            model.local_decoder.shape[-1].weight.fill_(.1)
+        output, _ = model.predict_field(inputs, surface, [0], options)
+        swapped, _ = model.predict_field(inputs, {**surface, "local_rgb_features": -local}, [0], options)
+        torch.testing.assert_close(output["means"], swapped["means"], atol=0, rtol=0)
+        for name in ("rgb", "scales", "quats", "alpha"):
+            self.assertFalse(torch.equal(output[name], swapped[name]), name)
+        self.assertLessEqual(float((output["rgb"] - .5).abs().max()), .040001)
+        (output["means"].sum() + output["scales"].sum() + output["rgb"].sum()).backward()
+        torch.testing.assert_close(points.grad, torch.full_like(points, .1))
+        self.assertIsNone(local.grad)
+        self.assertIsNone(features.grad)
+        for layer in (model.local_decoder.embedding[0], model.local_decoder.color, model.local_decoder.shape[-1]):
+            self.assertGreater(float(layer.weight.grad.norm()), 0.)
 
     def test_camera_controls_and_masked_photometric_loss(self):
         camera = CropCamera(linear_rpc(.2, -.1), torch.eye(3, dtype=torch.float64))

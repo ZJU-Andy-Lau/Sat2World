@@ -25,6 +25,23 @@ def gaussian_rgb(rgb, residual, limit=None):
     return (rgb + limit * residual.tanh()).clamp(0, 1)
 
 
+class LocalGaussianDecoder(nn.Module):
+    """Use a shared local image embedding to refine color and shape independently."""
+
+    def __init__(self):
+        super().__init__()
+        self.fine_norm = nn.LayerNorm(64)
+        self.embedding = nn.Sequential(nn.Linear(67, 32), nn.GELU())
+        self.color = nn.Linear(32, 3)
+        self.shape = nn.Sequential(nn.Linear(84, 64), nn.GELU(), nn.Linear(64, 8))
+        for output in (self.color, self.shape[-1]):
+            nn.init.zeros_(output.weight)
+            nn.init.zeros_(output.bias)
+
+    def forward(self, rgb, local):
+        return self.embedding(torch.cat((rgb, self.fine_norm(local.float())), dim=-1))
+
+
 class ENUGaussianModel(nn.Module):
     def __init__(self, weights, config):
         super().__init__()
@@ -37,10 +54,12 @@ class ENUGaussianModel(nn.Module):
         nn.init.normal_(self.gaussian[-1].weight, std=1e-3)
         nn.init.zeros_(self.gaussian[-1].bias)
         self.appearance = None
-        if config["stage4"].get("appearance") == "source":
+        appearance = config["stage4"].get("appearance")
+        if appearance in ("source", "fine_rgb"):
             self.appearance = nn.Sequential(nn.Linear(3, 16), nn.GELU(), nn.Linear(16, 3))
             nn.init.zeros_(self.appearance[-1].weight)
             nn.init.zeros_(self.appearance[-1].bias)
+        self.local_decoder = LocalGaussianDecoder() if appearance == "fine_rgb" else None
 
     def initialize(self, state):
         if state["phase"] == "enu_stage4_gaussians_v1":
@@ -48,6 +67,10 @@ class ENUGaussianModel(nn.Module):
             self.gaussian.load_state_dict(state["model"]["gaussian"])
             if self.appearance is not None and "appearance" in state["model"]:
                 self.appearance.load_state_dict(state["model"]["appearance"])
+            if "local_decoder" in state["model"]:
+                if self.local_decoder is None:
+                    raise ValueError("the checkpoint needs the fine_rgb Gaussian decoder")
+                self.local_decoder.load_state_dict(state["model"]["local_decoder"])
         else:
             self.load_inherited_geometry(state["model"])
         if self.mode != "shared":
@@ -69,6 +92,8 @@ class ENUGaussianModel(nn.Module):
         yield from self.gaussian.parameters()
         if self.appearance is not None:
             yield from self.appearance.parameters()
+        if self.local_decoder is not None:
+            yield from self.local_decoder.parameters()
 
     def train(self, mode=True):
         super().train(mode)
@@ -83,14 +108,20 @@ class ENUGaussianModel(nn.Module):
                  "gaussian": self.gaussian.state_dict()}
         if self.appearance is not None:
             state["appearance"] = self.appearance.state_dict()
+        if self.local_decoder is not None:
+            state["local_decoder"] = self.local_decoder.state_dict()
         return state
 
     def prepare_surface(self, inputs, cameras):
         with torch.set_grad_enabled(torch.is_grad_enabled() and self.mode != "frozen"):
-            encoded = self.geometry.encode(inputs)
+            encoded = self.geometry.encode(inputs, return_local=self.local_decoder is not None)
+            local = encoded[4].detach().flatten(0, 1) if self.local_decoder is not None else None
+            encoded = encoded[:4]
             affine = self.geometry.predict_affines(encoded[3][0], return_raw_reference=True)
             surface = self.geometry.reconstruct(inputs, cameras, encoded=encoded, affine_prediction=affine,
                                                 return_rpc_surface=True, return_features=True)
+            if local is not None:
+                surface["local_rgb_features"] = local
         return encoded, affine, surface
 
     def predict_field(self, inputs, surface, source_indices, options, *, similarity=None, learned=True,
@@ -105,6 +136,12 @@ class ENUGaussianModel(nn.Module):
                                align_corners=False).permute(0, 2, 3, 1)
         features = scale_render_gradient(surface["features"], options.get("feature_grad_gain", 1.))
         features = features.permute(0, 2, 3, 1)
+        local = None
+        if self.local_decoder is not None and learned:
+            local = surface["local_rgb_features"].detach()
+            if local.shape[-2:] != (side, side):
+                local = F.interpolate(local, size=(side, side), mode="bilinear", align_corners=False)
+            local = local.permute(0, 2, 3, 1)
         selected, steps = [], []
         for position, view in enumerate(source_indices):
             quota = options["max_gaussians"] // len(source_indices) + (
@@ -125,21 +162,31 @@ class ENUGaussianModel(nn.Module):
         def take(tensor):
             return torch.cat([tensor[view].flatten(0, 1)[indices] for view, indices in selected])
 
-        points, rgb, feature, spacing = take(centers).float(), take(colors), take(features), torch.cat(steps).float()
-        if options.get("voxel_m", 0.) > 0:
-            keep = _unique_voxels(points.detach(), options["voxel_m"])
-            points, rgb, feature, spacing = points[keep], rgb[keep], feature[keep], spacing[keep]
+        points = take(centers).float()
+        keep = (_unique_voxels(points.detach(), options["voxel_m"])
+                if options.get("voxel_m", 0.) > 0 else slice(None))
+        points, rgb = points[keep], take(colors)[keep]
+        spacing = torch.cat(steps)[keep].float()
         raw = points.new_zeros((len(points), 11))
+        latent = None
+        shape_raw = raw[:, :8]
         if learned:
-            attributes = torch.cat((feature.float(), rgb, spacing.log()[:, None]), dim=-1)
+            attributes = torch.cat((take(features)[keep].float(), rgb, spacing.log()[:, None]), dim=-1)
             raw = self.gaussian(attributes).float()
+            shape_raw = raw[:, :8]
+            if local is not None:
+                latent = self.local_decoder(rgb, take(local)[keep])
+                shape_raw = shape_raw + self.local_decoder.shape(torch.cat((attributes, latent), dim=-1)).float()
         scale_ref = (spacing[:, None] * points.new_tensor((.6, .6, .35))).clamp(.15, 8.)
-        scales = (scale_ref * raw[:, :3].tanh().exp()).clamp(.15, 8.)
-        quats = F.normalize(raw[:, 3:7].tanh() * .5 + points.new_tensor((1., 0., 0., 0.)), dim=-1)
-        alpha = (raw[:, 7] + math.log(2 / 3)).sigmoid()
-        color_raw = self.appearance(rgb).float() if self.appearance is not None and learned else raw[:, 8:]
-        limit = options.get("color_limit")
-        color = gaussian_rgb(rgb, color_raw, limit)
+        scales = (scale_ref * shape_raw[:, :3].tanh().exp()).clamp(.15, 8.)
+        quats = F.normalize(shape_raw[:, 3:7].tanh() * .5 + points.new_tensor((1., 0., 0., 0.)), dim=-1)
+        alpha = (shape_raw[:, 7] + math.log(2 / 3)).sigmoid()
+        color_residual = raw[:, 8:]
+        if self.appearance is not None and learned:
+            color_residual = self.appearance(rgb).float()
+            if latent is not None:
+                color_residual = color_residual + self.local_decoder.color(latent).float()
+        color = gaussian_rgb(rgb, color_residual, options.get("color_limit"))
         if appearance_stats is not None:
             delta = color - rgb
             mean = delta.detach().mean(dim=0)

@@ -1,0 +1,38 @@
+base: enu_stage3_normal_finetune_4090.yaml
+stage4:
+  mode: shared
+  protocol: heldout
+  projection: rpc
+  center: final
+  render_side: 128
+  max_gaussians: 32000
+  packed: false
+  voxel_m: 0.
+  fit_p95_px: 0.75
+  fit_max_px: 2.
+  min_support: 0.25
+  alpha_floor: 0.70
+  ssim_weight: 0.2
+  coverage_weight: 0.08
+  scale_weight: 0.005
+  render_weight: 0.3
+  render_warmup: 30
+  gaussian_lr: 0.0002
+  geometry_lr_factor: 0.1
+  appearance: fine_rgb
+  color_limit: 0.04
+  color_anchor_weight: 0.10
+  feature_grad_gain: 0.
+  center_grad_gain: 0.10
+  gaussian_gradient_clip: 1.
+  checkpoint_interval: 25
+  eval_interval: 50
+  max_consecutive_render_failures: 12
+  tensorboard: true
+  selection:
+    mean_error_tolerance: 0.
+    target_error_tolerance: 0.12
+    geometry_support_drop: 0.005
+    alpha_coverage_drop: 0.02
+    psnr_tolerance_db: 0.
+    ssim_tolerance: 0.002

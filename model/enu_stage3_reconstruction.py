@@ -80,8 +80,8 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
             raise ValueError(f"stage-two tensors do not match: {sorted(inherited ^ state.keys())}")
         self.load_trainable_state({**current, **state})
 
-    def encode(self, inputs):
-        return self._encode(inputs, None, dense_geometry=True)[0]
+    def encode(self, inputs, *, return_local=False):
+        return self._encode(inputs, None, dense_geometry=True, return_local=return_local)[0]
 
     def decode_surface(self, dense_tokens, fine, *, ray_inputs=None, return_features=False):
         # Preserve forward activations while reducing the new task's gradient into the warm-started backbone.

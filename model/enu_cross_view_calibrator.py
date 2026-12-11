@@ -91,17 +91,18 @@ class ENUCrossViewCalibrator(ENUCameraCalibrator):
         camera = self._read_camera(layers[23][:, :, 0], coarse_update, fine_update, masks)
         return layers[23], camera
 
-    def _encode(self, inputs, paired_rays, *, dense_geometry=False):
-        tokens, rope, patch, fine = self.encode_appearance(inputs["images"])
+    def _encode(self, inputs, paired_rays, *, dense_geometry=False, return_local=False):
+        tokens, rope, patch, local = self.encode_appearance(inputs["images"])
         descriptors = F.normalize(self.descriptor(patch).float(), dim=-1)
-        appearance, fine = self.ray_attention.appearance(descriptors, fine)
+        appearance, fine = self.ray_attention.appearance(descriptors, local)
         calibrated, camera = self._calibrate(tokens, rope, appearance, inputs, inputs)
         if dense_geometry:
             patch = calibrated[:, :, self.omega.patch_token_start:]
         paired = None
         if paired_rays is not None:
             paired = self._calibrate(tokens, rope, appearance, inputs, paired_rays)[1]
-        return (descriptors, fine, patch, camera), paired
+        encoded = (descriptors, fine, patch, camera)
+        return ((*encoded, local) if return_local else encoded), paired
 
     def encode(self, inputs):
         return self._encode(inputs, None)[0]
