@@ -1,0 +1,25 @@
+base: enu_stage3_normal_finetune_4090.yaml
+stage4:
+  mode: frozen
+  protocol: heldout
+  projection: rpc
+  center: final
+  render_side: 128
+  max_gaussians: 32000
+  packed: false
+  voxel_m: 0.
+  fit_p95_px: 0.75
+  fit_max_px: 2.
+  min_support: 0.25
+  alpha_floor: 0.70
+  ssim_weight: 0.2
+  coverage_weight: 0.08
+  scale_weight: 0.005
+  render_weight: 0.3
+  render_warmup: 30
+  gaussian_lr: 0.0002
+  geometry_lr_factor: 0.1
+  checkpoint_interval: 10
+  eval_interval: 25
+  max_consecutive_render_failures: 12
+  tensorboard: true

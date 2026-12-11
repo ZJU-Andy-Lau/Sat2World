@@ -83,7 +83,7 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
     def encode(self, inputs):
         return self._encode(inputs, None, dense_geometry=True)[0]
 
-    def decode_surface(self, dense_tokens, fine, *, ray_inputs=None):
+    def decode_surface(self, dense_tokens, fine, *, ray_inputs=None, return_features=False):
         # Preserve forward activations while reducing the new task's gradient into the warm-started backbone.
         scale = self.dense_backbone_grad
         dense_tokens = dense_tokens.detach() + scale * (dense_tokens-dense_tokens.detach())
@@ -101,9 +101,10 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
             up = (origin[:, None, None, None] + scale[:, None, None, None] *
                   up.unflatten(0, dense_tokens.shape[:2])).flatten(0, 1)
         offset = self.xy_limit_m * self.point_head(features).float().tanh().movedim(1, -1)
-        return up, offset
+        return (up, offset, features) if return_features else (up, offset)
 
-    def reconstruct(self, inputs, cameras, *, encoded=None, affine_prediction=None, return_rpc_surface=False):
+    def reconstruct(self, inputs, cameras, *, encoded=None, affine_prediction=None, return_rpc_surface=False,
+                    return_features=False):
         """Return dense points and masks from observed cameras and image features."""
         if inputs["images"].shape[0] != 1 or len(cameras) != inputs["images"].shape[1]:
             raise ValueError("reconstruct expects one scene and one observed camera per view")
@@ -112,7 +113,8 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
         if affine_prediction is None:
             affine_prediction = self.predict_affines(encoded[3][0], return_raw_reference=True)
         corrections = pixel_affine(affine_prediction[0]).detach()
-        up, offset = self.decode_surface(encoded[2], encoded[1], ray_inputs=inputs)
+        decoded = self.decode_surface(encoded[2], encoded[1], ray_inputs=inputs, return_features=return_features)
+        up, offset = decoded[:2]
         side, device = self.dense_grid, up.device
         pixels = dense_pixel_grid(side, device=device, continuous=True)
         stride = SIZE // side
@@ -137,6 +139,8 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
                    "image_valid": image_valid, "pixels": pixels, "cameras": cameras, "correction": corrections}
         if return_rpc_surface:
             surface.update(rpc_points=torch.stack(rpc_points), rpc_valid=torch.stack(rpc_validity))
+        if return_features:
+            surface["features"] = decoded[2]
         return surface
 
     @torch.no_grad()

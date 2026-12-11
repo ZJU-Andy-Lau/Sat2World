@@ -158,10 +158,12 @@ def _rpc_preview(segments, common):
     return None
 
 
-def stage3_objective(model, inputs, labels, geometry, cfg, *, generator=None, export=False, encoded=None, update=0):
+def stage3_objective(model, inputs, labels, geometry, cfg, *, generator=None, export=False, encoded=None, update=0,
+                     affine_prediction=None, surface=None):
     if encoded is None:
         encoded = model.encode(inputs)
-    affine = model.predict_affines(encoded[3][0], return_raw_reference=True)
+    affine = (model.predict_affines(encoded[3][0], return_raw_reference=True)
+              if affine_prediction is None else affine_prediction)
     base, losses, support, stats, examples, metrics = affine_objective(
         model, inputs, labels, geometry, cfg, generator=generator, export=export, encoded=encoded,
         affine_prediction=affine,
@@ -169,9 +171,10 @@ def stage3_objective(model, inputs, labels, geometry, cfg, *, generator=None, ex
     options = cfg["geometry"]
     dense = geometry["dense"]
     supervision = options.get("surface_supervision")
-    reconstruction_options = {"return_rpc_surface": True} if supervision is not None else {}
-    surface = model.reconstruct(inputs, geometry["cameras"], encoded=encoded, affine_prediction=affine,
-                                **reconstruction_options)
+    if surface is None:
+        reconstruction_options = {"return_rpc_surface": True} if supervision is not None else {}
+        surface = model.reconstruct(inputs, geometry["cameras"], encoded=encoded, affine_prediction=affine,
+                                    **reconstruction_options)
     device = surface["up"].device
     with torch.autocast(device_type=device.type, enabled=False):
         truth = dense["enu_m"].to(device)

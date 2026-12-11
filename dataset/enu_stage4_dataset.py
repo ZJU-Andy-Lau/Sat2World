@@ -1,0 +1,67 @@
+"""Online ENU crops with a separately described rendering target."""
+
+import torch
+
+from dataset.enu_epoch_dataset import EpochENUSampler
+from dataset.io import read_image_tif
+from dataset.phase1_dataset import UnusableCrop
+from geometry.enu_rpc import dense_pixel_grid
+from geometry.phase1_geometry import SIZE
+
+
+class Stage4Sampler(EpochENUSampler):
+    def __init__(self, scenes, config, seed, crops_per_scene, protocol, side, *, limit=None):
+        if protocol not in ("same_group", "heldout"):
+            raise ValueError(f"unknown rendering protocol {protocol}")
+        self.protocol, self.render_side = protocol, side
+        super().__init__(scenes, config, seed, 0, crops_per_scene=crops_per_scene)
+        if limit is not None:
+            self.count = min(self.count, limit)
+
+    def training_sample(self, epoch, slot, cursor, *, paired=False):
+        try:
+            return super().training_sample(epoch, slot, cursor, paired=paired)
+        except UnusableCrop as error:
+            return {"crop_failure": str(error), "metadata": {"scene": self.scenes[slot % len(self.scenes)][0].scene_id,
+                                                              "view_ids": [], "render_target_view_id": None}}
+
+    def _assemble_crop(self, scene, frame, views, windows, cameras, reports, slot, rng):
+        index = int(rng.integers(1, len(views)))
+        target_id = views[index].view_id
+        source_indices = [i for i in range(len(views)) if i != index]
+        source_cameras = [cameras[i] for i in source_indices]
+        supervision = {"view_id": target_id, "index": index, "camera": cameras[index],
+                       "image_path": views[index].image_path, "window": windows[index],
+                       "height_path": views[index].height_path, "rpc_path": views[index].rpc_path}
+        if self.protocol == "heldout":
+            target, mask = read_image_tif(views[index].image_path, window=windows[index], return_valid_mask=True)
+            supervision.update(rgb=target, mask=mask, index=None)
+            selected = source_indices
+        else:
+            selected = range(len(views))
+        crop_views, crop_windows, crop_cameras, crop_reports = (
+            [items[i] for i in selected] for items in (views, windows, cameras, reports)
+        )
+        base = super()._assemble_crop(scene, frame, crop_views, crop_windows, crop_cameras, crop_reports, slot, rng)
+        supervision["coverage"] = _coverage(cameras[index], source_cameras, self.render_side,
+                                            self.config["fit"]["up_range_m"])
+        base["render_target"] = supervision
+        base["metadata"]["render_target_view_id"] = target_id
+        base["metadata"]["render_target_window"] = windows[index]
+        base["metadata"]["render_target_rpc_path"] = views[index].rpc_path
+        return base
+
+
+def _coverage(target, sources, side, up_range):
+    """Fixed coverage from camera footprints, independent of the predicted field and alpha."""
+    pixels = dense_pixel_grid(side, continuous=True)
+    support = torch.ones(len(pixels), dtype=torch.bool)
+    for up in (up_range[0] * .5, 0., up_range[1] * .5):
+        world, visible, _ = target.unproject_at_up(pixels, pixels.new_tensor(up))
+        seen = torch.zeros_like(visible)
+        for source in sources:
+            coordinates, valid = source.project(world)
+            inside = ((coordinates >= 1.) & (coordinates <= SIZE - 2.)).all(-1)
+            seen |= valid & inside
+        support &= visible & seen
+    return support.reshape(side, side)

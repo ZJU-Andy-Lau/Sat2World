@@ -1,0 +1,128 @@
+"""A scene-level Gaussian field attached to the stage-three ENU surface."""
+
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from model.enu_stage3_reconstruction import ENUStage3Reconstructor
+
+
+SURFACE_HEADS = ("point_decoder.", "surface_fusion.", "height_head.", "point_head.")
+
+
+class ENUGaussianModel(nn.Module):
+    def __init__(self, weights, config):
+        super().__init__()
+        data = config["data"]
+        self.geometry = ENUStage3Reconstructor(weights, config["model"], config["geometry"],
+                                               data["fit"]["up_range_m"], ray_up_m=data["ray_up_m"])
+        self.geometry_keys = tuple(self.geometry.trainable_state())
+        self.mode = config["stage4"]["mode"]
+        self.gaussian = nn.Sequential(nn.Linear(52, 64), nn.GELU(), nn.Linear(64, 11))
+        nn.init.normal_(self.gaussian[-1].weight, std=1e-3)
+        nn.init.zeros_(self.gaussian[-1].bias)
+
+    def initialize(self, state):
+        if state["phase"] == "enu_stage4_gaussians_v1":
+            self.geometry.load_trainable_state(state["model"]["geometry"])
+            self.gaussian.load_state_dict(state["model"]["gaussian"])
+        else:
+            self.geometry.load_trainable_state(state["model"])
+        if self.mode != "shared":
+            for name, parameter in self.geometry.named_parameters():
+                trainable = self.mode == "joint" and name.startswith(SURFACE_HEADS)
+                parameter.requires_grad_(trainable)
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.mode == "frozen":
+            self.geometry.eval()
+        return self
+
+    def trainable_state(self):
+        # Stage-four checkpoints carry every inherited delta, including frozen deltas.
+        weights = dict(self.geometry.named_parameters())
+        return {"geometry": {name: weights[name].detach() for name in self.geometry_keys},
+                "gaussian": self.gaussian.state_dict()}
+
+    def prepare_surface(self, inputs, cameras):
+        with torch.set_grad_enabled(torch.is_grad_enabled() and self.mode != "frozen"):
+            encoded = self.geometry.encode(inputs)
+            affine = self.geometry.predict_affines(encoded[3][0], return_raw_reference=True)
+            surface = self.geometry.reconstruct(inputs, cameras, encoded=encoded, affine_prediction=affine,
+                                                return_rpc_surface=True, return_features=True)
+        return encoded, affine, surface
+
+    def predict_field(self, inputs, surface, source_indices, options, *, similarity=None, learned=True):
+        centers = surface["points"] if options["center"] == "final" else surface["rpc_points"]
+        validity = surface["valid"] if options["center"] == "final" else surface["rpc_valid"]
+        if similarity is not None:
+            centers = similarity.inverse(centers)
+        side = centers.shape[1]
+        colors = F.interpolate(inputs["images"][0].float(), size=(side, side), mode="bilinear",
+                               align_corners=False).permute(0, 2, 3, 1)
+        features = surface["features"].permute(0, 2, 3, 1)
+        selected, steps = [], []
+        for position, view in enumerate(source_indices):
+            quota = options["max_gaussians"] // len(source_indices) + (
+                position < options["max_gaussians"] % len(source_indices)
+            )
+            with torch.no_grad():
+                indices = _sample_grid(validity[view], quota)
+                if not len(indices):
+                    continue
+                local_step = _neighbor_spacing(centers[view].detach(), validity[view])
+                sample_step = local_step * (side / math.sqrt(len(indices)))
+            selected.append((view, indices))
+            steps.append(sample_step.expand(len(indices)))
+        if not selected:
+            from render.enu_gaussians import UnusableRender
+            raise UnusableRender("no source surface with valid points")
+
+        def take(tensor):
+            return torch.cat([tensor[view].flatten(0, 1)[indices] for view, indices in selected])
+
+        points, rgb, feature, spacing = take(centers).float(), take(colors), take(features), torch.cat(steps).float()
+        if options.get("voxel_m", 0.) > 0:
+            keep = _unique_voxels(points.detach(), options["voxel_m"])
+            points, rgb, feature, spacing = points[keep], rgb[keep], feature[keep], spacing[keep]
+        raw = points.new_zeros((len(points), 11))
+        if learned:
+            attributes = torch.cat((feature.float(), rgb, spacing.log()[:, None]), dim=-1)
+            raw = self.gaussian(attributes).float()
+        scale_ref = (spacing[:, None] * points.new_tensor((.6, .6, .35))).clamp(.15, 8.)
+        scales = (scale_ref * raw[:, :3].tanh().exp()).clamp(.15, 8.)
+        quats = F.normalize(raw[:, 3:7].tanh() * .5 + points.new_tensor((1., 0., 0., 0.)), dim=-1)
+        alpha = (raw[:, 7] + math.log(2 / 3)).sigmoid()
+        logit = torch.logit(rgb.clamp(.002, .998))
+        rgb = (logit + 2 * raw[:, 8:].tanh()).sigmoid()
+        return {"means": points, "scales": scales, "quats": quats, "alpha": alpha, "rgb": rgb}, scale_ref
+
+
+def _sample_grid(valid, quota):
+    side = valid.shape[0]
+    count = min(side, max(1, math.ceil(math.sqrt(quota))))
+    axis = ((torch.arange(count, device=valid.device) + .5) * side / count).long()
+    row, col = torch.meshgrid(axis, axis, indexing="ij")
+    index = (row * side + col)[valid[row, col]]
+    if len(index) > quota:
+        index = index[(torch.arange(quota, device=valid.device) * len(index) // quota).long()]
+    return index
+
+
+def _neighbor_spacing(points, valid):
+    distances = torch.cat((
+        (points[1:] - points[:-1]).norm(dim=-1)[valid[1:] & valid[:-1]],
+        (points[:, 1:] - points[:, :-1]).norm(dim=-1)[valid[:, 1:] & valid[:, :-1]],
+    ))
+    distances = distances[(distances > 1e-4) & distances.isfinite()]
+    return distances.median().clamp(.05, 20.) if len(distances) else points.new_tensor(1.)
+
+
+def _unique_voxels(points, voxel):
+    _, bins = torch.unique(torch.floor(points / voxel).to(torch.int64), dim=0, return_inverse=True)
+    index = torch.arange(len(points), device=points.device)
+    first = torch.full_like(index, len(points)).scatter_reduce_(0, bins, index, reduce="amin", include_self=True)
+    return first[first < len(points)].sort().values

@@ -1,0 +1,133 @@
+"""Masked RGB and geometry losses for ENU Gaussian rendering."""
+
+import torch
+from torch.nn import functional as F
+
+from loss.common import ssim_map
+from loss.enu_stage3_objective import stage3_objective
+from render.enu_gaussians import UnusableRender, fit_render_camera, render_gaussians
+
+
+def render_target(sample, inputs, surface):
+    target = sample["render_target"]
+    index = target["index"]
+    if index is None:
+        identity = torch.eye(3, dtype=torch.float64)
+        return (target["camera"], identity, target["rgb"], target["mask"],
+                list(range(inputs["images"].shape[1])))
+    return (surface["cameras"][index], surface["correction"][index],
+            inputs["images"][0, index], inputs["image_masks"][0, index],
+            [view for view in range(inputs["images"].shape[1]) if view != index])
+
+
+def photo_objective(rendered, rgb, mask, coverage, scale, scale_ref, options):
+    alpha = rendered["alpha"]
+    side = alpha.shape[0]
+    target = F.interpolate(rgb[None].to(alpha), size=(side, side), mode="area")[0]
+    support = (F.adaptive_avg_pool2d(mask[None, None].to(alpha), (side, side))[0, 0] >= 1.)
+    support &= coverage.to(device=alpha.device)
+    if float(support.float().mean()) < options["min_support"]:
+        raise UnusableRender("insufficient fixed image support")
+    residual = (rendered["rgb"] - target)[:, support]
+    l1 = residual.abs().mean()
+    mse = residual.square().mean()
+    ssim_valid = F.avg_pool2d(support[None, None].float(), 5, stride=1, padding=2)[0, 0] >= 1.
+    similarity = ssim_map(rendered["rgb"][None], target[None], eps=1e-12)[0, 0]
+    ssim = similarity[ssim_valid].mean() if bool(ssim_valid.any()) else l1.new_tensor(1.)
+    l_cov = (options["alpha_floor"] - alpha[support]).relu().square().mean()
+    l_scale = (scale.log() - scale_ref.log()).square().mean()
+    loss = l1 + options["ssim_weight"] * (1 - ssim)
+    loss = loss + options["coverage_weight"] * l_cov + options["scale_weight"] * l_scale
+    metrics = {"rgb_mae": float(l1.detach()), "psnr": float(-10 * mse.detach().clamp_min(1e-8).log10()),
+               "ssim": float(ssim.detach()), "alpha_coverage": float((alpha[support] > .5).float().mean()),
+               "alpha_mean": float(alpha[support].detach().mean()), "image_support": float(support.float().mean()),
+               "coverage_loss": float(l_cov.detach()), "scale_loss": float(l_scale.detach())}
+    return loss, metrics, target, support
+
+
+def geometry_metrics(surface, sample):
+    geometry = sample["geometry"]
+    truth = geometry["dense"]["enu_m"].to(surface["points"])
+    valid = geometry["dense"]["valid"].to(surface["valid"]) & surface["valid"]
+    delta = surface["points"][valid] - truth[valid]
+    similarity = geometry.get("enu_similarity")
+    if similarity is not None:
+        delta = similarity.inverse_delta(delta)
+    if not len(delta):
+        return {"geometry_valid": 0.}
+    from geometry.enu_bundle import affine_displacements
+
+    target = geometry["target_affines"].to(surface["correction"])
+    affine = (affine_displacements(surface["correction"]) - affine_displacements(target)).norm(dim=-1).mean()
+    return {"height_error_m": float(delta[:, 2].abs().mean()), "xy_error_m": float(delta[:, :2].norm(dim=-1).mean()),
+            "point_error_m": float(delta.norm(dim=-1).mean()), "affine_error_px": float(affine),
+            "geometry_valid": float(valid.float().mean())}
+
+
+@torch.no_grad()
+def target_height_metrics(image, target, sample, support, data):
+    from dataset.io import read_height_tif
+    from dataset.phase1_dataset import cached_rpc, crop_transform
+    from geometry.enu_rpc import ENUFrame, dense_pixel_grid
+    from geometry.phase1_geometry import unproject
+
+    side = support.shape[-1]
+    height, valid = read_height_tif(target["height_path"], window=target["window"])
+    relief = F.adaptive_max_pool2d(height[None], (side, side)) + F.adaptive_max_pool2d(-height[None], (side, side))
+    height = F.adaptive_avg_pool2d(height[None], (side, side))[0, 0].flatten().double()
+    valid = F.adaptive_avg_pool2d(valid[None].float(), (side, side))[0, 0].flatten() >= 1.
+    valid &= relief.flatten() <= data["surface_relief_m"]
+    rpc = cached_rpc(target["rpc_path"])
+    rc = dense_pixel_grid(side, continuous=True)
+    height = torch.where(valid, height + data["elevation_offset_m"], float(rpc.HEIGHT_OFF))
+    world, ok, _ = unproject(rpc, rc, height, crop_transform(target["window"]), tolerance=.005)
+    frame = ENUFrame.at(world.new_tensor(sample["metadata"]["enu_origin"]))
+    up = frame.from_geodetic(world)[:, 2].to(image["up"])
+    valid = (ok & valid).to(support.device) & support.flatten()
+    accepted = valid & image["surface_valid"].flatten() & up.isfinite()
+    row = {"render_height_support": int(accepted.sum()),
+           "render_height_coverage": float(accepted.sum() / valid.sum().clamp_min(1))}
+    if bool(accepted.any()):
+        row["render_height_mae_m"] = float((image["up"].flatten()[accepted] - up[accepted]).abs().mean())
+    return row
+
+
+def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=False, baseline=False, train=True):
+    options = cfg["stage4"]
+    encoded, affine, surface = model.prepare_surface(inputs, sample["geometry"]["cameras"])
+    total = None
+    with torch.no_grad(), torch.autocast(inputs["images"].device.type, enabled=False):
+        metrics = geometry_metrics(surface, sample)
+    if train and model.mode != "frozen":
+        generator = torch.Generator().manual_seed(cfg["seed"] + sample["metadata"]["cursor"])
+        total, _, _, _, _, _ = stage3_objective(
+            model.geometry, inputs, labels, sample["geometry"], cfg, generator=generator,
+            encoded=encoded, update=update, affine_prediction=affine, surface=surface,
+        )
+        metrics["geometry_loss"] = float(total.detach())
+    try:
+        observed, correction, rgb, mask, sources = render_target(sample, inputs, surface)
+        up_range = cfg["data"]["fit"]["up_range_m"]
+        camera = fit_render_camera(observed, correction, up_range, options["projection"],
+                                   p95_px=options["fit_p95_px"], max_px=options["fit_max_px"])
+        similarity = sample["geometry"].get("enu_similarity")
+        field, scale_ref = model.predict_field(inputs, surface, sources, options,
+                                              similarity=similarity, learned=not baseline)
+        image = render_gaussians(field, camera, options["render_side"], packed=options["packed"],
+                                 with_surface=preview or not train)
+        photo, render_metrics, target, support = photo_objective(
+            image, rgb, mask, sample["render_target"]["coverage"], field["scales"], scale_ref, options,
+        )
+    except UnusableRender as error:
+        return total, {**metrics, "render_valid": 0., "render_failure": str(error)}, None
+    metrics.update(camera.fit, **render_metrics, render_valid=1., gaussians=len(field["means"]),
+                   render_loss=float(photo.detach()))
+    if not train:
+        metrics.update(target_height_metrics(image, sample["render_target"], sample, support, cfg["data"]))
+    weight = options["render_weight"] * min(1., (update + 1) / options["render_warmup"])
+    total = photo if total is None else total + weight * photo
+    artifact = None
+    if preview:
+        artifact = {"field": field, "render": image, "target": target, "support": support,
+                    "camera": camera, "surface": surface}
+    return total, metrics, artifact

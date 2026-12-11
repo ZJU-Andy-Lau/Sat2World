@@ -419,6 +419,8 @@ def cross_view_stage(cfg):
 
 
 def phase_name(cfg):
+    if cfg.get("stage4") is not None:
+        return "enu_stage4_gaussians_v1"
     if cfg.get("pipeline") != "enu":
         return "match_only_v1"
     if stage3(cfg):

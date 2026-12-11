@@ -206,6 +206,9 @@ class EpochENUSampler:
             raise ValueError(f"no scene has {low} usable views for epoch sampling")
         self.count = len(self.scenes) * crops_per_scene if crops_per_scene is not None else count
 
+    def _assemble_crop(self, scene, frame, views, windows, cameras, reports, slot, rng):
+        return _crop_sample(scene, frame, views, windows, cameras, reports, slot, self.config)
+
     def __len__(self):
         return self.count
 
@@ -273,8 +276,8 @@ class EpochENUSampler:
                             fitted = [fit_enu_rpc(cached_rpc(view.rpc_path), frame, win[2:], self.config["fit"],
                                                   pixel_origin=win[:2]) for view, win in zip(views, windows, strict=True)]
                             cameras = [CropCamera(rpc, torch.eye(3, dtype=torch.float64)) for rpc, _ in fitted]
-                            base = _crop_sample(scene, frame, views, windows, cameras, [report for _, report in fitted],
-                                                slot, self.config)
+                            base = self._assemble_crop(scene, frame, views, windows, cameras,
+                                                       [report for _, report in fitted], slot, rng)
                         except (RPCFitError, UnusableCrop) as error:
                             last_error = str(error)
                             continue
