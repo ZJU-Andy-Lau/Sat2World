@@ -89,9 +89,10 @@ def load_config(path):
             or not 0 < stage4["min_support"] <= 1):
         raise ValueError("invalid stage-four configuration")
     limit = stage4.get("color_limit")
-    if (stage4.get("appearance", "coupled") not in ("coupled", "source", "fine_rgb")
+    appearance = stage4.get("appearance", "coupled")
+    if (appearance not in ("coupled", "source", "fine_rgb", "multiview")
             or (limit is not None and not 0 < limit <= 1)
-            or (stage4.get("appearance") in ("source", "fine_rgb") and limit is None)
+            or (appearance in ("source", "fine_rgb", "multiview") and limit is None)
             or any(not 0 <= stage4.get(key, 1.) <= 1
                    for key in ("feature_grad_gain", "center_grad_gain"))
             or not math.isfinite(stage4.get("color_anchor_weight", 0.))

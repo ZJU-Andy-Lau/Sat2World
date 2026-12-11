@@ -6,8 +6,10 @@ import torch
 
 from engine.stage4_selection import select_render_checkpoint
 from geometry.enu_rpc import CropCamera
+from geometry.phase1_geometry import GRID
 from loss.enu_stage4_objective import photo_objective
-from model.enu_stage4_gaussians import ENUGaussianModel, LocalGaussianDecoder, gaussian_rgb, scale_render_gradient
+from model.enu_stage4_gaussians import (ENUGaussianModel, LocalGaussianDecoder, MultiviewGaussianDecoder,
+                                       gaussian_rgb, scale_render_gradient)
 from render.enu_gaussian_io import export_field, load_render_export
 from render.enu_gaussians import fit_render_camera, given_pinhole, render_gaussians
 from scripts.stage4_3dgs import clip_training_gradients
@@ -47,6 +49,7 @@ class Stage4Test(unittest.TestCase):
         model.gaussian = torch.nn.Linear(52, 11, bias=False)
         model.appearance = torch.nn.Linear(3, 3, bias=False)
         model.local_decoder = None
+        model.multiview_decoder = None
         with torch.no_grad():
             model.gaussian.weight.fill_(.05)
             model.appearance.weight.fill_(.2)
@@ -97,6 +100,7 @@ class Stage4Test(unittest.TestCase):
         model.gaussian = torch.nn.Linear(52, 11)
         model.appearance = torch.nn.Linear(3, 3)
         model.local_decoder = None
+        model.multiview_decoder = None
         row, col = torch.meshgrid(torch.arange(4.), torch.arange(4.), indexing="ij")
         points = torch.stack((col, row, torch.zeros_like(row)), dim=-1)[None].requires_grad_()
         features = torch.zeros((1, 48, 4, 4), requires_grad=True)
@@ -145,6 +149,45 @@ class Stage4Test(unittest.TestCase):
         loss, metrics, _, _ = photo_objective(rendered, target, mask, coverage, scale, scale, options)
         self.assertLess(float(loss), 1e-6)
         self.assertEqual(metrics["alpha_coverage"], 1.)
+
+    def test_multiview_gaussian_uses_only_rgb_and_patch_tokens_for_attributes(self):
+        torch.manual_seed(17)
+        model = ENUGaussianModel.__new__(ENUGaussianModel)
+        torch.nn.Module.__init__(model)
+        model.gaussian = model.appearance = model.local_decoder = None
+        model.multiview_decoder = MultiviewGaussianDecoder()
+        decoder = model.multiview_decoder
+        row, col = torch.meshgrid(torch.arange(4.), torch.arange(4.), indexing="ij")
+        points = torch.stack((col, row, torch.zeros_like(row)), dim=-1)[None].requires_grad_()
+        patches = torch.randn((1, GRID * GRID, 2048), requires_grad=True)
+        images = torch.full((1, 1, 3, 4, 4), .5)
+        surface = {"points": points, "valid": torch.ones((1, 4, 4), dtype=torch.bool), "multiview_tokens": patches}
+        options = dict(center="final", max_gaussians=16, color_limit=.04, feature_grad_gain=0., center_grad_gain=.1)
+
+        reference, initial_scale = model.predict_field({"images": images}, surface, [0], options, learned=False)
+        initial, _ = model.predict_field({"images": images}, surface, [0], options)
+        for name in reference:
+            torch.testing.assert_close(initial[name], reference[name], rtol=0, atol=0)
+        with torch.no_grad():
+            decoder.attributes[-1].weight.copy_(.15 * torch.randn_like(decoder.attributes[-1].weight))
+        output, _ = model.predict_field({"images": images}, surface, [0], options)
+        shifted_tokens, _ = model.predict_field({"images": images}, {**surface, "multiview_tokens": -patches}, [0],
+                                                 options)
+        shifted_rgb, _ = model.predict_field({"images": images + .1}, surface, [0], options)
+        shifted_points, scale = model.predict_field({"images": images}, {**surface, "points": points * 10}, [0],
+                                                     options)
+        torch.testing.assert_close(initial_scale, scale)
+        torch.testing.assert_close(shifted_points["means"], 10 * output["means"])
+        for name in ("rgb", "scales", "quats", "alpha"):
+            torch.testing.assert_close(output[name], shifted_points[name], rtol=0, atol=0)
+            self.assertFalse(torch.equal(output[name], shifted_tokens[name]), name)
+            self.assertFalse(torch.equal(output[name], shifted_rgb[name]), name)
+        self.assertLessEqual(float((output["rgb"] - .5).abs().max()), .040001)
+        sum(value.sum() for value in output.values()).backward()
+        self.assertIsNone(patches.grad)
+        torch.testing.assert_close(points.grad, torch.full_like(points, .1))
+        self.assertGreater(float(decoder.patch_projection[1].weight.grad.norm()), 0.)
+        self.assertTrue(bool((decoder.attributes[-1].weight.grad.abs().sum(dim=1) > 0).all()))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for gsplat")
     def test_rpc_gaussian_backward_occlusion_and_export(self):

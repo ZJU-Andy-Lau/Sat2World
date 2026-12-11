@@ -6,6 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from geometry.phase1_geometry import GRID
 from model.enu_stage3_reconstruction import ENUStage3Reconstructor
 
 
@@ -42,6 +43,24 @@ class LocalGaussianDecoder(nn.Module):
         return self.embedding(torch.cat((rgb, self.fine_norm(local.float())), dim=-1))
 
 
+class MultiviewGaussianDecoder(nn.Module):
+    """Decode Gaussian attributes from source color and final Omega patch tokens."""
+
+    def __init__(self):
+        super().__init__()
+        self.patch_projection = nn.Sequential(nn.LayerNorm(2048), nn.Linear(2048, 64), nn.GELU())
+        self.attributes = nn.Sequential(nn.Linear(67, 64), nn.GELU(), nn.Linear(64, 11))
+        nn.init.zeros_(self.attributes[-1].weight)
+        nn.init.zeros_(self.attributes[-1].bias)
+
+    def patch_grid(self, patches, side):
+        features = self.patch_projection(patches).transpose(1, 2).unflatten(-1, (GRID, GRID))
+        return F.interpolate(features, (side, side), mode="bilinear", align_corners=False).permute(0, 2, 3, 1)
+
+    def forward(self, rgb, features):
+        return self.attributes(torch.cat((rgb, features), dim=-1))
+
+
 class ENUGaussianModel(nn.Module):
     def __init__(self, weights, config):
         super().__init__()
@@ -50,11 +69,14 @@ class ENUGaussianModel(nn.Module):
                                                data["fit"]["up_range_m"], ray_up_m=data["ray_up_m"])
         self.geometry_keys = tuple(self.geometry.trainable_state())
         self.mode = config["stage4"]["mode"]
-        self.gaussian = nn.Sequential(nn.Linear(52, 64), nn.GELU(), nn.Linear(64, 11))
-        nn.init.normal_(self.gaussian[-1].weight, std=1e-3)
-        nn.init.zeros_(self.gaussian[-1].bias)
-        self.appearance = None
         appearance = config["stage4"].get("appearance")
+        self.multiview_decoder = MultiviewGaussianDecoder() if appearance == "multiview" else None
+        self.gaussian = None
+        if self.multiview_decoder is None:
+            self.gaussian = nn.Sequential(nn.Linear(52, 64), nn.GELU(), nn.Linear(64, 11))
+            nn.init.normal_(self.gaussian[-1].weight, std=1e-3)
+            nn.init.zeros_(self.gaussian[-1].bias)
+        self.appearance = None
         if appearance in ("source", "fine_rgb"):
             self.appearance = nn.Sequential(nn.Linear(3, 16), nn.GELU(), nn.Linear(16, 3))
             nn.init.zeros_(self.appearance[-1].weight)
@@ -63,14 +85,21 @@ class ENUGaussianModel(nn.Module):
 
     def initialize(self, state):
         if state["phase"] == "enu_stage4_gaussians_v1":
-            self.load_inherited_geometry(state["model"]["geometry"])
-            self.gaussian.load_state_dict(state["model"]["gaussian"])
-            if self.appearance is not None and "appearance" in state["model"]:
-                self.appearance.load_state_dict(state["model"]["appearance"])
-            if "local_decoder" in state["model"]:
-                if self.local_decoder is None:
-                    raise ValueError("the checkpoint needs the fine_rgb Gaussian decoder")
-                self.local_decoder.load_state_dict(state["model"]["local_decoder"])
+            weights = state["model"]
+            self.load_inherited_geometry(weights["geometry"])
+            if self.multiview_decoder is not None:
+                if "multiview_decoder" in weights:
+                    self.multiview_decoder.load_state_dict(weights["multiview_decoder"])
+            elif "multiview_decoder" in weights:
+                raise ValueError("the checkpoint needs the multi-view Gaussian decoder")
+            else:
+                self.gaussian.load_state_dict(weights["gaussian"])
+                if self.appearance is not None and "appearance" in weights:
+                    self.appearance.load_state_dict(weights["appearance"])
+                if "local_decoder" in weights:
+                    if self.local_decoder is None:
+                        raise ValueError("the checkpoint needs the fine_rgb Gaussian decoder")
+                    self.local_decoder.load_state_dict(weights["local_decoder"])
         else:
             self.load_inherited_geometry(state["model"])
         if self.mode != "shared":
@@ -89,11 +118,9 @@ class ENUGaussianModel(nn.Module):
             weights[name].copy_(state[name])
 
     def gaussian_parameters(self):
-        yield from self.gaussian.parameters()
-        if self.appearance is not None:
-            yield from self.appearance.parameters()
-        if self.local_decoder is not None:
-            yield from self.local_decoder.parameters()
+        for module in (self.gaussian, self.appearance, self.local_decoder, self.multiview_decoder):
+            if module is not None:
+                yield from module.parameters()
 
     def train(self, mode=True):
         super().train(mode)
@@ -104,12 +131,11 @@ class ENUGaussianModel(nn.Module):
     def trainable_state(self):
         # Stage-four checkpoints carry every inherited delta, including frozen deltas.
         weights = dict(self.geometry.named_parameters())
-        state = {"geometry": {name: weights[name].detach() for name in self.geometry_keys},
-                 "gaussian": self.gaussian.state_dict()}
-        if self.appearance is not None:
-            state["appearance"] = self.appearance.state_dict()
-        if self.local_decoder is not None:
-            state["local_decoder"] = self.local_decoder.state_dict()
+        state = {"geometry": {name: weights[name].detach() for name in self.geometry_keys}}
+        for name in ("gaussian", "appearance", "local_decoder", "multiview_decoder"):
+            module = getattr(self, name)
+            if module is not None:
+                state[name] = module.state_dict()
         return state
 
     def prepare_surface(self, inputs, cameras):
@@ -118,8 +144,11 @@ class ENUGaussianModel(nn.Module):
             local = encoded[4].detach().flatten(0, 1) if self.local_decoder is not None else None
             encoded = encoded[:4]
             affine = self.geometry.predict_affines(encoded[3][0], return_raw_reference=True)
+            multiview = self.multiview_decoder is not None
             surface = self.geometry.reconstruct(inputs, cameras, encoded=encoded, affine_prediction=affine,
-                                                return_rpc_surface=True, return_features=True)
+                                                return_rpc_surface=True, return_features=not multiview)
+            if multiview:
+                surface["multiview_tokens"] = encoded[2][0]
             if local is not None:
                 surface["local_rgb_features"] = local
         return encoded, affine, surface
@@ -134,8 +163,8 @@ class ENUGaussianModel(nn.Module):
         side = centers.shape[1]
         colors = F.interpolate(inputs["images"][0].float(), size=(side, side), mode="bilinear",
                                align_corners=False).permute(0, 2, 3, 1)
-        features = scale_render_gradient(surface["features"], options.get("feature_grad_gain", 1.))
-        features = features.permute(0, 2, 3, 1)
+        multiview = self.multiview_decoder is not None
+        feature_gain = options.get("feature_grad_gain", 1.)
         local = None
         if self.local_decoder is not None and learned:
             local = surface["local_rgb_features"].detach()
@@ -151,10 +180,11 @@ class ENUGaussianModel(nn.Module):
                 indices = _sample_grid(validity[view], quota)
                 if not len(indices):
                     continue
-                local_step = _neighbor_spacing(centers[view].detach(), validity[view])
-                sample_step = local_step * (side / math.sqrt(len(indices)))
+                if not multiview:
+                    local_step = _neighbor_spacing(centers[view].detach(), validity[view])
+                    sample_step = local_step * (side / math.sqrt(len(indices)))
+                    steps.append(sample_step.expand(len(indices)))
             selected.append((view, indices))
-            steps.append(sample_step.expand(len(indices)))
         if not selected:
             from render.enu_gaussians import UnusableRender
             raise UnusableRender("no source surface with valid points")
@@ -166,18 +196,26 @@ class ENUGaussianModel(nn.Module):
         keep = (_unique_voxels(points.detach(), options["voxel_m"])
                 if options.get("voxel_m", 0.) > 0 else slice(None))
         points, rgb = points[keep], take(colors)[keep]
-        spacing = torch.cat(steps)[keep].float()
         raw = points.new_zeros((len(points), 11))
         latent = None
-        shape_raw = raw[:, :8]
-        if learned:
-            attributes = torch.cat((take(features)[keep].float(), rgb, spacing.log()[:, None]), dim=-1)
-            raw = self.gaussian(attributes).float()
-            shape_raw = raw[:, :8]
+        if multiview:
+            scale_ref = points.new_tensor((1., 1., .6)).expand_as(points)
+            if learned:
+                patches = scale_render_gradient(surface["multiview_tokens"], feature_gain)
+                features = self.multiview_decoder.patch_grid(patches, side)
+                raw = self.multiview_decoder(rgb, take(features)[keep]).float()
+        else:
+            spacing = torch.cat(steps)[keep].float()
+            scale_ref = (spacing[:, None] * points.new_tensor((.6, .6, .35))).clamp(.15, 8.)
+            if learned:
+                features = scale_render_gradient(surface["features"], feature_gain).permute(0, 2, 3, 1)
+                attributes = torch.cat((take(features)[keep].float(), rgb, spacing.log()[:, None]), dim=-1)
+                raw = self.gaussian(attributes).float()
             if local is not None:
                 latent = self.local_decoder(rgb, take(local)[keep])
-                shape_raw = shape_raw + self.local_decoder.shape(torch.cat((attributes, latent), dim=-1)).float()
-        scale_ref = (spacing[:, None] * points.new_tensor((.6, .6, .35))).clamp(.15, 8.)
+        shape_raw = raw[:, :8]
+        if latent is not None:
+            shape_raw = shape_raw + self.local_decoder.shape(torch.cat((attributes, latent), dim=-1)).float()
         scales = (scale_ref * shape_raw[:, :3].tanh().exp()).clamp(.15, 8.)
         quats = F.normalize(shape_raw[:, 3:7].tanh() * .5 + points.new_tensor((1., 0., 0., 0.)), dim=-1)
         alpha = (shape_raw[:, 7] + math.log(2 / 3)).sigmoid()
