@@ -136,7 +136,7 @@ JAX 样例的原始校准 RPC 可作为**给定校准目标相机**的协议，�
 5. **TensorBoard。** 保存目标 RGB、渲染 RGB、有效掩码、误差图、alpha、相机深度和 ENU Up。同步记录每目标 PSNR/SSIM、覆盖、拟合误差、目标失败率、高斯数量与尺度分布，以及阶段三几何误差、分组梯度、显存与耗时。
 6. **推理与导出。** 当仅给源 RGB、初始 RPC 和 h 时也产出校正、物理 ENU 点云及高斯集合。支持外部目标相机重载渲染。主存档用 NPZ 保存米制中心、尺度、`wxyz`、alpha 和 RGB，JSON 保存 ENU 原点、ECEF 旋转、高程基准、源 ID、相机和拟合质量。可选标准 3DGS PLY 输出对数尺度、不透明度 logit 和 SH DC，逐字段测试读回。可另导出普通点云 PLY 供几何检查。
 
-当前 Git 工作树不含样例和权重目录。实施时可由本机主工作树的 `data/jax_data`、`weights` 向训练入口传入绝对路径。显存测试和 checkpoint 在单独工作目录保存。
+阶段四分支在本机项目目录 `/media/andylau/新加卷/Sat2World` 中检出。训练使用该目录下的 `data/jax_data` 和 `weights`。测试和 checkpoint 在各自的 `work_dirs/` 子目录保存。
 
 ## 8. 验收矩阵与实施顺序
 

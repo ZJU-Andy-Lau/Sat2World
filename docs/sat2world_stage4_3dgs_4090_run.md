@@ -34,10 +34,10 @@ RPC 路径按目标 RPC 直接计算每个中心的像素坐标，用解析 Jaco
 
 ## 启动训练
 
-从阶段三检查点启动默认配方。以下数据和权重路径对应本机主工作树。工作目录位于当前阶段四工作树。保留目录和命令中的训练、验证参数即可一键续训。短测可附加 `--max-updates 2`，继续长跑时去掉它。阶段四配置的总调度预算由 epoch 数确定。
+从阶段三检查点启动默认配方。在本机原项目目录的阶段四分支上运行。数据、权重和输出均在该目录下。保留目录和命令中的训练、验证参数即可一键续训。短测可附加 `--max-updates 2`，继续长跑时去掉它。阶段四配置的总调度预算由 epoch 数确定。
 
 ```bash
-cd /home/andylau/.codex/worktrees/f423/Sat2World
+cd "/media/andylau/新加卷/Sat2World"
 source /home/andylau/anaconda3/etc/profile.d/conda.sh
 conda activate geo
 export OMP_NUM_THREADS=2
@@ -45,7 +45,7 @@ export CUDA_HOME=/usr/local/cuda-11.8
 export TORCH_CUDA_ARCH_LIST=8.9
 export MAX_JOBS=2
 
-SAT2WORLD_LOCAL="/media/andylau/新加卷/Sat2World"
+SAT2WORLD_LOCAL="$PWD"
 python -m scripts.stage4_3dgs \
   --config default_configs/enu_stage4_3dgs_4090.yaml \
   --data-root "$SAT2WORLD_LOCAL/data/jax_data/verified_train_val/Sat2World_train" \
