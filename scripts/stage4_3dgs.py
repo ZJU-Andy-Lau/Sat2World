@@ -105,6 +105,9 @@ def load_config(path):
     gaussian_clip = stage4.get("gaussian_gradient_clip")
     if gaussian_clip is not None and (not math.isfinite(gaussian_clip) or gaussian_clip <= 0):
         raise ValueError("gaussian_gradient_clip must be finite and positive")
+    cross_weight = stage4.get("cross_view_render_weight", 0.)
+    if not math.isfinite(cross_weight) or cross_weight < 0:
+        raise ValueError("cross_view_render_weight must be finite and nonnegative")
     if stage4.get("selection") is not None:
         validate_selection_options(stage4["selection"])
     cfg = {**base, "stage4": options["stage4"]}
@@ -141,13 +144,16 @@ def _samplers(args, cfg):
             raise ValueError("five sources plus a target require --protocol heldout")
         data["views"] = args.source_views + 1
     data["merge_val_into_train"] = False
+    single_source = options.get("cross_view_render_weight", 0.) > 0
     prototype = source_index(args.data_root, args.data_index_cache)
-    training = Stage4Sampler(prototype, data, seed, args.crops_per_scene, options["protocol"], options["render_side"])
+    training = Stage4Sampler(prototype, data, seed, args.crops_per_scene, options["protocol"], options["render_side"],
+                             single_source=single_source)
     validation = None
     if args.val_root or args.eval_only or args.camera_check:
         records = source_index(args.val_root, args.data_index_cache) if args.val_root else prototype
         validation = Stage4Sampler(records, data, seed + 1_000_003, args.val_crops,
-                                   options["protocol"], options["render_side"], limit=args.val_crops)
+                                   options["protocol"], options["render_side"], limit=args.val_crops,
+                                   single_source=single_source)
     return training, validation
 
 
@@ -209,7 +215,13 @@ def _preview(writer, artifact, step, prefix):
     image, target, support = artifact["render"], artifact["target"], artifact["support"]
     panels = {"rgb": image["rgb"], "target": target, "error": (image["rgb"] - target).abs(),
               "alpha": image["alpha"][None], "support": support[None].float()}
+    if "source" in artifact:
+        panels["source"] = artifact["source"]
+        panels["error"] = panels["error"].masked_fill(~support[None], 0.)
+        writer.writer.add_text(f"{prefix}/pair", artifact["pair"], step)
     for name in ("up", "depth"):
+        if name not in image:
+            continue
         values = image[name]
         valid = image["surface_valid"]
         if bool(valid.any()):
@@ -231,7 +243,8 @@ def _artifact_surface(artifact, sample):
 @torch.no_grad()
 def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False, capture_export=False):
     model.eval()
-    rows, export, shown = [], None, False
+    rows, export, shown, cross_shown = [], None, False, False
+    show_cross = writer is not None and cfg["stage4"].get("cross_view_render_weight", 0.) > 0
     source = SceneSamples(sampler, sampler.seed, False)
     with _scene_loader(source, range(len(sampler)), args.workers) as data:
         for cursor, sample in enumerate(data):
@@ -244,11 +257,15 @@ def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False, capture
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 _, metrics, artifact = stage4_objective(
                     model, inputs, labels, sample, cfg, update=step, baseline=baseline, train=False,
-                    preview=not shown,
+                    preview=not shown or (show_cross and not cross_shown),
                 )
             if artifact is not None:
-                _preview(writer, artifact, step, "validation/render")
-                shown = True
+                if not shown:
+                    _preview(writer, artifact, step, "validation/render")
+                    shown = True
+                if show_cross and not cross_shown and "cross_view" in artifact:
+                    _preview(writer, artifact["cross_view"], step, "validation/cross_view")
+                    cross_shown = True
                 if capture_export and export is None:
                     export = (artifact["field"], sample["metadata"], artifact["camera"],
                               _artifact_surface(artifact, sample))
@@ -290,6 +307,8 @@ def clip_training_gradients(geometry, gaussian, geometry_limit, gaussian_limit):
 
 def train(model, sampler, validation, cfg, args, state, immutable, writer, *, geometry_reference=None):
     options = cfg["stage4"]
+    show_cross = writer is not None and options.get("cross_view_render_weight", 0.) > 0
+    cross_shown = False
     selection = options.get("selection")
     main_group = {"name": "gaussian", "params": list(model.gaussian_parameters()), "lr": options["gaussian_lr"]}
     groups = [main_group]
@@ -380,13 +399,16 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer, *, ge
             optimizer.zero_grad(set_to_none=True)
             torch.cuda.reset_peak_memory_stats()
             position = cursor % len(sampler)
+            if position == 0:
+                cross_shown = False
             if "crop_failure" in sample:
                 loss, metrics, artifact = None, {"render_valid": 0., "render_failure": sample["crop_failure"]}, None
             else:
                 inputs, labels = to_device(sample, "cuda")
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     loss, metrics, artifact = stage4_objective(
-                        model, inputs, labels, sample, cfg, update=progress["step"], preview=position == 0,
+                        model, inputs, labels, sample, cfg, update=progress["step"],
+                        preview=position == 0 or (show_cross and not cross_shown),
                     )
             progress["failed_renders"] = 0 if metrics["render_valid"] else progress["failed_renders"] + 1
             valid = loss is not None and bool(torch.isfinite(loss.detach()))
@@ -417,7 +439,8 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer, *, ge
                      "views": sample["metadata"]["view_ids"]}
             append_event(log, event, console=False)
             line = " ".join(f"{name}={metrics[name]:.4g}" for name in (
-                "total_loss", "psnr", "ssim", "alpha_coverage", "affine_error_px", "height_error_m", "point_error_m",
+                "total_loss", "psnr", "cross_view_psnr", "ssim", "alpha_coverage", "affine_error_px",
+                "height_error_m", "point_error_m",
                 "seconds", "peak_allocated_mib",
             ) if name in metrics)
             print(f"E{cursor // len(sampler) + 1:04d} B{position + 1:03d}/{len(sampler)} "
@@ -426,7 +449,11 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer, *, ge
                   flush=True)
             if writer:
                 writer.scalars("train", metrics, progress["cursor"])
-                _preview(writer, artifact, progress["cursor"], "train/render")
+                if position == 0:
+                    _preview(writer, artifact, progress["cursor"], "train/render")
+                if show_cross and not cross_shown and artifact is not None and "cross_view" in artifact:
+                    _preview(writer, artifact["cross_view"], progress["cursor"], "train/cross_view")
+                    cross_shown = True
             if progress["failed_renders"] >= options["max_consecutive_render_failures"]:
                 checkpoint()
                 raise RuntimeError("too many consecutive failed rendering targets")

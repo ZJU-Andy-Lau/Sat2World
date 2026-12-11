@@ -22,11 +22,15 @@ def render_target(sample, inputs, surface):
             [view for view in range(inputs["images"].shape[1]) if view != index])
 
 
+def _target_support(mask, side):
+    return F.adaptive_avg_pool2d(mask[None, None].float(), (side, side))[0, 0] >= 1.
+
+
 def photo_objective(rendered, rgb, mask, coverage, scale, scale_ref, options):
     alpha = rendered["alpha"]
     side = alpha.shape[0]
     target = F.interpolate(rgb[None].to(alpha), size=(side, side), mode="area")[0]
-    support = (F.adaptive_avg_pool2d(mask[None, None].to(alpha), (side, side))[0, 0] >= 1.)
+    support = _target_support(mask.to(alpha.device), side)
     support &= coverage.to(device=alpha.device)
     if float(support.float().mean()) < options["min_support"]:
         raise UnusableRender("insufficient fixed image support")
@@ -45,6 +49,36 @@ def photo_objective(rendered, rgb, mask, coverage, scale, scale_ref, options):
                "alpha_mean": float(alpha[support].detach().mean()), "image_support": float(support.float().mean()),
                "coverage_loss": float(l_cov.detach()), "scale_loss": float(l_scale.detach())}
     return loss, metrics, target, support
+
+
+def single_source_objective(model, inputs, surface, sample, camera, options, *, baseline, preview):
+    target = sample["render_target"]
+    masks = target["source_coverage"]
+    side = options["render_side"]
+    supported = masks & _target_support(target["mask"], side)
+    eligible = (supported.float().mean(dim=(1, 2)) >= options["min_support"]).nonzero().flatten()
+    if not len(eligible):
+        raise UnusableRender("no source with sufficient fixed target support")
+    cursor = sample["metadata"]["cursor"]
+    source = int(eligible[cursor % len(eligible)])
+    field, scale_ref = model.predict_field(
+        inputs, surface, [source], options, similarity=sample["geometry"].get("enu_similarity"), learned=not baseline,
+    )
+    image = render_gaussians(field, camera, side, packed=options["packed"])
+    with torch.autocast(inputs["images"].device.type, enabled=False):
+        loss, scores, rgb, support = photo_objective(
+            image, target["rgb"], target["mask"], masks[source], field["scales"], scale_ref,
+            {**options, "scale_weight": 0.},
+        )
+    source_id = sample["metadata"]["view_ids"][source]
+    target_id = sample["metadata"]["render_target_view_id"]
+    scores = {f"cross_view_{key}": scores[key] for key in ("psnr", "ssim", "rgb_mae", "alpha_coverage", "image_support")}
+    scores.update(cross_view_valid=1., cross_view_loss=float(loss.detach()), cross_view_pair=f"{source_id} → {target_id}")
+    artifact = None
+    if preview:
+        artifact = {"render": image, "target": rgb, "support": support,
+                    "source": inputs["images"][0, source], "pair": scores["cross_view_pair"]}
+    return loss, scores, artifact
 
 
 def geometry_metrics(surface, sample, *, record_support=False):
@@ -134,6 +168,17 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
                    opacity_deviation=float(opacity_deviation.detach()))
     photo = (photo + options.get("color_anchor_weight", 0.) * color_deviation
              + options.get("opacity_anchor_weight", 0.) * opacity_deviation)
+    cross_view = None
+    cross_weight = options.get("cross_view_render_weight", 0.)
+    if cross_weight:
+        try:
+            cross_loss, cross_metrics, cross_view = single_source_objective(
+                model, inputs, surface, sample, camera, options, baseline=baseline, preview=preview,
+            )
+            metrics.update(cross_metrics)
+            photo = photo + cross_weight * cross_loss
+        except UnusableRender as error:
+            metrics.update(cross_view_valid=0., cross_view_failure=str(error))
     if not train:
         metrics.update(target_height_metrics(image, sample["render_target"], sample, support, cfg["data"]))
     weight = options["render_weight"] * min(1., (update + 1) / options["render_warmup"])
@@ -144,4 +189,6 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
     if preview:
         artifact = {"field": field, "render": image, "target": target, "support": support,
                     "camera": camera, "surface": surface}
+        if cross_view is not None:
+            artifact["cross_view"] = cross_view
     return total, metrics, artifact

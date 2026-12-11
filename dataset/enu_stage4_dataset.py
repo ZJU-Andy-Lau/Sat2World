@@ -10,10 +10,13 @@ from geometry.phase1_geometry import SIZE
 
 
 class Stage4Sampler(EpochENUSampler):
-    def __init__(self, scenes, config, seed, crops_per_scene, protocol, side, *, limit=None):
+    def __init__(self, scenes, config, seed, crops_per_scene, protocol, side, *, limit=None, single_source=False):
         if protocol not in ("same_group", "heldout"):
             raise ValueError(f"unknown rendering protocol {protocol}")
         self.protocol, self.render_side = protocol, side
+        if single_source and protocol != "heldout":
+            raise ValueError("single-source rendering requires a held-out target view")
+        self.single_source = single_source
         super().__init__(scenes, config, seed, 0, crops_per_scene=crops_per_scene)
         if limit is not None:
             self.count = min(self.count, limit)
@@ -43,8 +46,13 @@ class Stage4Sampler(EpochENUSampler):
             [items[i] for i in selected] for items in (views, windows, cameras, reports)
         )
         base = super()._assemble_crop(scene, frame, crop_views, crop_windows, crop_cameras, crop_reports, slot, rng)
-        supervision["coverage"] = _coverage(cameras[index], source_cameras, self.render_side,
-                                            self.config["fit"]["up_range_m"])
+        coverage, per_source = _coverage(
+            cameras[index], source_cameras, self.render_side, self.config["fit"]["up_range_m"],
+            source_masks=base["inputs"]["image_masks"] if self.single_source else None,
+        )
+        supervision["coverage"] = coverage
+        if per_source is not None:
+            supervision["source_coverage"] = per_source
         base["render_target"] = supervision
         base["metadata"]["render_target_view_id"] = target_id
         base["metadata"]["render_target_window"] = windows[index]
@@ -52,16 +60,20 @@ class Stage4Sampler(EpochENUSampler):
         return base
 
 
-def _coverage(target, sources, side, up_range):
+def _coverage(target, sources, side, up_range, *, source_masks=None):
     """Fixed coverage from camera footprints, independent of the predicted field and alpha."""
     pixels = dense_pixel_grid(side, continuous=True)
     support = torch.ones(len(pixels), dtype=torch.bool)
+    per_source = None if source_masks is None else support.expand(len(sources), -1).clone()
     for up in (up_range[0] * .5, 0., up_range[1] * .5):
         world, visible, _ = target.unproject_at_up(pixels, pixels.new_tensor(up))
         seen = torch.zeros_like(visible)
-        for source in sources:
+        for index, source in enumerate(sources):
             coordinates, valid = source.project(world)
             inside = ((coordinates >= 1.) & (coordinates <= SIZE - 2.)).all(-1)
             seen |= valid & inside
+            if per_source is not None:
+                row, col = coordinates.round().long().clamp(0, SIZE - 1).unbind(-1)
+                per_source[index] &= visible & valid & inside & source_masks[index, row, col]
         support &= visible & seen
-    return support.reshape(side, side)
+    return support.reshape(side, side), None if per_source is None else per_source.reshape(-1, side, side)

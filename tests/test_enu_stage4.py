@@ -1,17 +1,20 @@
 import tempfile
 import unittest
 from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
+from dataset.enu_stage4_dataset import _coverage
 from engine.stage4_selection import select_render_checkpoint
 from geometry.enu_rpc import CropCamera
-from geometry.phase1_geometry import GRID
-from loss.enu_stage4_objective import photo_objective
+from geometry.phase1_geometry import GRID, SIZE
+from loss.enu_stage4_objective import photo_objective, single_source_objective
 from model.enu_stage4_gaussians import (ENUGaussianModel, LocalGaussianDecoder, MultiviewGaussianDecoder,
                                        gaussian_opacity, gaussian_rgb, scale_render_gradient)
 from render.enu_gaussian_io import export_field, load_render_export
-from render.enu_gaussians import fit_render_camera, given_pinhole, render_gaussians
+from render.enu_gaussians import UnusableRender, fit_render_camera, given_pinhole, render_gaussians
 from scripts.stage4_3dgs import clip_training_gradients
 from test_enu_pipeline import linear_rpc
 
@@ -66,6 +69,51 @@ class Stage4Test(unittest.TestCase):
         loss.backward()
         self.assertTrue(bool((alpha.grad[:, :4] < 0).all()))
         self.assertEqual(float(alpha.grad[:, 4:].abs().max()), 0.)
+
+    def test_source_coverage_filters_each_sources_invalid_pixels(self):
+        camera = CropCamera(linear_rpc(0., 0.), torch.eye(3, dtype=torch.float64))
+        masks = torch.ones(2, SIZE, SIZE, dtype=torch.bool)
+        masks[0, :, SIZE // 2:] = False
+        masks[1, :, :SIZE // 2] = False
+        plain, _ = _coverage(camera, [camera, camera], 8, (-100., 100.))
+        joint, single = _coverage(camera, [camera, camera], 8, (-100., 100.), source_masks=masks)
+        torch.testing.assert_close(plain, joint)
+        self.assertTrue(bool(single[0, :, :4].all()))
+        self.assertTrue(bool(single[1, :, 4:].all()))
+        self.assertFalse(bool((single[0] & single[1]).any()))
+
+    def test_cross_view_objective_selects_one_source_and_supervises_fixed_support(self):
+        prediction = torch.full((3, 8, 8), .25, requires_grad=True)
+        target = torch.ones(3, 8, 8)
+        masks = torch.ones((3, 8, 8), dtype=torch.bool)
+        masks[0] = False
+        masks[1, :, 4:] = False
+        masks[2, :, :4] = False
+        inputs = {"images": torch.zeros(1, 3, 3, 8, 8)}
+        sample = {"render_target": {"mask": torch.ones(8, 8, dtype=torch.bool), "rgb": target,
+                                    "source_coverage": masks},
+                  "metadata": {"cursor": 1, "view_ids": [10, 11, 12], "render_target_view_id": 30},
+                  "geometry": {}}
+        scale = torch.ones(1, 3)
+        model = SimpleNamespace(predict_field=Mock(return_value=({"scales": scale}, scale)))
+        options = dict(render_side=8, packed=False, min_support=.25, alpha_floor=.9, ssim_weight=0.,
+                       coverage_weight=.3, scale_weight=.005)
+        with patch("loss.enu_stage4_objective.render_gaussians",
+                   return_value={"rgb": prediction, "alpha": torch.ones(8, 8)}):
+            loss, metrics, preview = single_source_objective(model, inputs, {}, sample, None, options,
+                                                           baseline=False, preview=True)
+        self.assertEqual(model.predict_field.call_args.args[2], [2])
+        self.assertEqual(metrics["cross_view_pair"], "12 → 30")
+        self.assertEqual(metrics["cross_view_image_support"], .5)
+        self.assertAlmostEqual(float(loss.detach()), .75)
+        torch.testing.assert_close(preview["target"], target)
+        loss.backward()
+        self.assertEqual(float(prediction.grad[:, :, :4].abs().max()), 0.)
+        self.assertTrue(bool((prediction.grad[:, :, 4:] < 0).all()))
+        masks.zero_()
+        with self.assertRaisesRegex(UnusableRender, "no source"):
+            single_source_objective(model, inputs, {}, sample, None, options, baseline=False, preview=False)
+        self.assertEqual(model.predict_field.call_count, 1)
 
     def test_protected_rgb_is_independent_of_surface_features(self):
         model = ENUGaussianModel.__new__(ENUGaussianModel)
