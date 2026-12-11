@@ -1,6 +1,6 @@
 base: enu_stage3_normal_finetune_4090.yaml
 stage4:
-  mode: frozen
+  mode: shared
   protocol: heldout
   projection: rpc
   center: final
