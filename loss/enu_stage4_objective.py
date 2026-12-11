@@ -1,5 +1,7 @@
 """Masked RGB and geometry losses for ENU Gaussian rendering."""
 
+import hashlib
+
 import torch
 from torch.nn import functional as F
 
@@ -45,23 +47,26 @@ def photo_objective(rendered, rgb, mask, coverage, scale, scale_ref, options):
     return loss, metrics, target, support
 
 
-def geometry_metrics(surface, sample):
+def geometry_metrics(surface, sample, *, record_support=False):
     geometry = sample["geometry"]
     truth = geometry["dense"]["enu_m"].to(surface["points"])
     valid = geometry["dense"]["valid"].to(surface["valid"]) & surface["valid"]
+    support = {}
+    if record_support:
+        support["geometry_mask_sha256"] = hashlib.sha256(valid.cpu().contiguous().numpy().tobytes()).hexdigest()
     delta = surface["points"][valid] - truth[valid]
     similarity = geometry.get("enu_similarity")
     if similarity is not None:
         delta = similarity.inverse_delta(delta)
     if not len(delta):
-        return {"geometry_valid": 0.}
+        return {"geometry_valid": 0., **support}
     from geometry.enu_bundle import affine_displacements
 
     target = geometry["target_affines"].to(surface["correction"])
     affine = (affine_displacements(surface["correction"]) - affine_displacements(target)).norm(dim=-1).mean()
     return {"height_error_m": float(delta[:, 2].abs().mean()), "xy_error_m": float(delta[:, :2].norm(dim=-1).mean()),
             "point_error_m": float(delta.norm(dim=-1).mean()), "affine_error_px": float(affine),
-            "geometry_valid": float(valid.float().mean())}
+            "geometry_valid": float(valid.float().mean()), **support}
 
 
 @torch.no_grad()
@@ -97,7 +102,7 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
     encoded, affine, surface = model.prepare_surface(inputs, sample["geometry"]["cameras"])
     total = None
     with torch.no_grad(), torch.autocast(inputs["images"].device.type, enabled=False):
-        metrics = geometry_metrics(surface, sample)
+        metrics = geometry_metrics(surface, sample, record_support=not train and options.get("selection") is not None)
     if train and model.mode != "frozen":
         generator = torch.Generator().manual_seed(cfg["seed"] + sample["metadata"]["cursor"])
         total, _, _, _, _, _ = stage3_objective(
@@ -111,20 +116,26 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
         camera = fit_render_camera(observed, correction, up_range, options["projection"],
                                    p95_px=options["fit_p95_px"], max_px=options["fit_max_px"])
         similarity = sample["geometry"].get("enu_similarity")
-        field, scale_ref = model.predict_field(inputs, surface, sources, options,
-                                              similarity=similarity, learned=not baseline)
+        appearance_stats = {}
+        field, scale_ref = model.predict_field(inputs, surface, sources, options, similarity=similarity,
+                                              learned=not baseline, appearance_stats=appearance_stats)
         image = render_gaussians(field, camera, options["render_side"], packed=options["packed"],
                                  with_surface=preview or not train)
-        photo, render_metrics, target, support = photo_objective(
-            image, rgb, mask, sample["render_target"]["coverage"], field["scales"], scale_ref, options,
-        )
+        with torch.autocast(inputs["images"].device.type, enabled=False):
+            photo, render_metrics, target, support = photo_objective(
+                image, rgb, mask, sample["render_target"]["coverage"], field["scales"], scale_ref, options,
+            )
     except UnusableRender as error:
         return total, {**metrics, "render_valid": 0., "render_failure": str(error)}, None
-    metrics.update(camera.fit, **render_metrics, render_valid=1., gaussians=len(field["means"]),
-                   render_loss=float(photo.detach()))
+    color_deviation = appearance_stats.pop("color_deviation")
+    metrics.update(camera.fit, **render_metrics, **appearance_stats, render_valid=1., gaussians=len(field["means"]),
+                   render_loss=float(photo.detach()), color_deviation=float(color_deviation.detach()))
+    photo = photo + options.get("color_anchor_weight", 0.) * color_deviation
     if not train:
         metrics.update(target_height_metrics(image, sample["render_target"], sample, support, cfg["data"]))
     weight = options["render_weight"] * min(1., (update + 1) / options["render_warmup"])
+    if train:
+        metrics["weighted_render_loss"] = float((photo if total is None else weight * photo).detach())
     total = photo if total is None else total + weight * photo
     artifact = None
     if preview:

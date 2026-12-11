@@ -9,6 +9,7 @@ from importlib.metadata import version
 import json
 import math
 from pathlib import Path
+from tempfile import mkdtemp
 import time
 
 import torch
@@ -21,6 +22,7 @@ from engine.checkpoint import restore_rng_state
 from engine.distributed import seed_everything
 from engine.enu_ddp import SceneCursors, SceneSamples, _scene_loader, _stop_signals, truncate_event_log
 from engine.phase1_tensorboard import Phase1TensorBoard
+from engine.stage4_selection import select_render_checkpoint, validate_selection_options
 from loss.enu_stage4_objective import stage4_objective
 from model.enu_stage4_gaussians import ENUGaussianModel
 from render.enu_gaussian_io import export_field
@@ -38,6 +40,8 @@ def parse_args():
     parser.add_argument("--data-index-cache", type=Path, default=Path("work_dirs/enu_data_index"))
     parser.add_argument("--omega-weights", type=Path)
     parser.add_argument("--init-from", type=Path)
+    parser.add_argument("--geometry-reference", type=Path,
+                        help="Stage-three checkpoint defining geometry acceptance when initializing from stage four")
     parser.add_argument("--auto-resume", action="store_true")
     parser.add_argument("--mode", choices=("frozen", "joint", "shared"))
     parser.add_argument("--protocol", choices=("heldout", "same_group"))
@@ -84,6 +88,20 @@ def load_config(path):
                                            "max_consecutive_render_failures")) < 1
             or not 0 < stage4["min_support"] <= 1):
         raise ValueError("invalid stage-four configuration")
+    limit = stage4.get("color_limit")
+    if (stage4.get("appearance", "coupled") not in ("coupled", "source")
+            or (limit is not None and not 0 < limit <= 1)
+            or (stage4.get("appearance") == "source" and limit is None)
+            or any(not 0 <= stage4.get(key, 1.) <= 1
+                   for key in ("feature_grad_gain", "center_grad_gain"))
+            or not math.isfinite(stage4.get("color_anchor_weight", 0.))
+            or stage4.get("color_anchor_weight", 0.) < 0):
+        raise ValueError("invalid stage-four appearance or rendering gradient settings")
+    gaussian_clip = stage4.get("gaussian_gradient_clip")
+    if gaussian_clip is not None and (not math.isfinite(gaussian_clip) or gaussian_clip <= 0):
+        raise ValueError("gaussian_gradient_clip must be finite and positive")
+    if stage4.get("selection") is not None:
+        validate_selection_options(stage4["selection"])
     cfg = {**base, "stage4": options["stage4"]}
     return cfg
 
@@ -206,9 +224,9 @@ def _artifact_surface(artifact, sample):
 
 
 @torch.no_grad()
-def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False):
+def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False, capture_export=False):
     model.eval()
-    rows, exported, shown = [], False, False
+    rows, export, shown = [], None, False
     source = SceneSamples(sampler, sampler.seed, False)
     with _scene_loader(source, range(len(sampler)), args.workers) as data:
         for cursor, sample in enumerate(data):
@@ -221,16 +239,14 @@ def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False):
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 _, metrics, artifact = stage4_objective(
                     model, inputs, labels, sample, cfg, update=step, baseline=baseline, train=False,
-                    preview=not shown or (args.export and not exported),
+                    preview=not shown,
                 )
             if artifact is not None:
                 _preview(writer, artifact, step, "validation/render")
                 shown = True
-                if args.export and not exported:
-                    export_field(args.work_dir / "export", artifact["field"], sample["metadata"],
-                                 camera=artifact["camera"], surface=_artifact_surface(artifact, sample),
-                                 side=cfg["stage4"]["render_side"])
-                    exported = True
+                if capture_export and export is None:
+                    export = (artifact["field"], sample["metadata"], artifact["camera"],
+                              _artifact_surface(artifact, sample))
             views = sample["metadata"]["view_ids"]
             target_view = sample["metadata"]["render_target_view_id"]
             rows.append({**metrics, "scene": sample["metadata"]["scene"], "target_view": target_view,
@@ -242,18 +258,42 @@ def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False):
     if writer:
         writer.scalars("validation", summary, step)
     print(json.dumps({"event": kind, "step": step, **summary}), flush=True)
-    return summary
+    return result, export
 
 
-def train(model, sampler, validation, cfg, args, state, immutable, writer):
+def write_export(cfg, work, export, *, selected_step=None):
+    if export is not None:
+        directory = work / "export"
+        if selected_step is not None:
+            directory.mkdir(parents=True, exist_ok=True)
+            directory = Path(mkdtemp(prefix=f"step_{selected_step:06d}.", dir=directory))
+        field, metadata, camera, surface = export
+        export_field(directory, field, metadata, camera=camera, surface=surface,
+                     side=cfg["stage4"]["render_side"])
+        return str(directory.resolve().relative_to(work.resolve()))
+    return None
+
+
+def clip_training_gradients(geometry, gaussian, geometry_limit, gaussian_limit):
+    if gaussian_limit is None:
+        return {"gradient_norm": float(torch.nn.utils.clip_grad_norm_(geometry + gaussian, geometry_limit))}
+    geometric = float(torch.nn.utils.clip_grad_norm_(geometry, geometry_limit)) if geometry else 0.
+    radiometric = float(torch.nn.utils.clip_grad_norm_(gaussian, gaussian_limit))
+    return {"gradient_norm": math.hypot(geometric, radiometric),
+            "geometry_gradient_norm": geometric, "gaussian_gradient_norm": radiometric}
+
+
+def train(model, sampler, validation, cfg, args, state, immutable, writer, *, geometry_reference=None):
     options = cfg["stage4"]
-    main_group = {"name": "gaussian", "params": list(model.gaussian.parameters()), "lr": options["gaussian_lr"]}
+    selection = options.get("selection")
+    main_group = {"name": "gaussian", "params": list(model.gaussian_parameters()), "lr": options["gaussian_lr"]}
     groups = [main_group]
     if options["mode"] != "frozen":
         groups.extend(stage_optimizer(model.geometry, cfg["train"]).param_groups)
         for group in groups[1:]:
             group["lr"] *= options["geometry_lr_factor"]
     optimizer = torch.optim.AdamW(groups, weight_decay=cfg["train"]["weight_decay"])
+    geometry_parameters = [parameter for group in groups[1:] for parameter in group["params"]]
     limit = len(sampler) * cfg["train"]["max_epochs"]
     stop = min(limit, args.max_updates) if args.max_updates else limit
     scheduler = stage_scheduler(optimizer, {**cfg["train"], "schedule_updates": limit})
@@ -267,16 +307,61 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer):
         truncate_event_log(log, progress["cursor"], progress["step"], byte_offset=progress.get("log_offset"))
         append_event(log, {"event": "resume", "cursor": progress["cursor"], "step": progress["step"]})
 
-    def checkpoint():
+    def checkpoint(filename="last.pt"):
         if writer:
             writer.flush()
         progress["log_offset"] = log.stat().st_size if log.exists() else 0
-        save_state(args.work_dir / "last.pt", model, optimizer, scheduler, cfg, immutable, progress)
+        save_state(args.work_dir / filename, model, optimizer, scheduler, cfg, immutable, progress)
 
     if state is None:
-        checkpoint()
         if validation is not None:
-            evaluate(model, validation, cfg, args, writer, 0, baseline=True)
+            current = None
+            if geometry_reference is not None:
+                current = {k: v.cpu().clone() for k, v in model.trainable_state()["geometry"].items()}
+                model.load_inherited_geometry(geometry_reference)
+            baseline, _ = evaluate(model, validation, cfg, args, writer, 0, baseline=True)
+            if current is not None:
+                model.load_inherited_geometry(current)
+            if selection is not None:
+                select_render_checkpoint(baseline, baseline, selection)
+                progress["validation_reference"] = baseline
+        checkpoint()
+    elif selection is not None:
+        if "validation_reference" not in progress:
+            raise ValueError("resume checkpoint lacks the fixed stage-three validation reference")
+        best_path = args.work_dir / "best.pt"
+        if best_path.is_file():
+            best = torch.load(best_path, map_location="cpu", weights_only=False)
+            if best["immutable"] != immutable or best["config"] != cfg:
+                raise ValueError("best.pt belongs to a different training run")
+            progress["best_selection"] = best["progress"]["best_selection"]
+        elif progress.pop("best_selection", None) is not None:
+            print("[startup] best.pt is missing; the next eligible evaluation can replace it", flush=True)
+
+    def validate_and_select():
+        step = progress["step"]
+        result, export = evaluate(model, validation, cfg, args, writer, step, capture_export=args.export)
+        if selection is None:
+            write_export(cfg, args.work_dir, export)
+            return
+        decision = select_render_checkpoint(progress["validation_reference"], result, selection)
+        best = progress.get("best_selection")
+        promoted = False
+        if decision["accepted"]:
+            score = [decision["metrics"]["psnr"], decision["metrics"]["ssim"]]
+            if best is None or score > best["score"]:
+                progress["best_selection"] = {"step": step, "score": score, "metrics": decision["metrics"]}
+                promoted = True
+        append_event(log, {"event": "selection", "step": step, "cursor": progress["cursor"],
+                           **decision, "promoted": promoted})
+        if writer:
+            writer.scalars("validation/selection", {"accepted": int(decision["accepted"]),
+                                                    "promoted": int(promoted)}, step)
+        if promoted:
+            directory = write_export(cfg, args.work_dir, export, selected_step=step)
+            if directory is not None:
+                progress["best_selection"]["export"] = directory
+            checkpoint("best.pt")
     positions = SceneCursors(progress["cursor"], len(sampler), cfg["train"]["max_epochs"], 1, 0)
     data = SceneSamples(sampler, cfg["seed"], False)
     with _stop_signals() as stopping, _scene_loader(data, positions, args.workers) as loader:
@@ -302,15 +387,14 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer):
             valid = loss is not None and bool(torch.isfinite(loss.detach()))
             if valid:
                 loss.backward()
-                norm = torch.nn.utils.clip_grad_norm_(
-                    [p for group in optimizer.param_groups for p in group["params"]], cfg["train"]["gradient_clip"],
-                )
-                valid = bool(torch.isfinite(norm))
+                norms = clip_training_gradients(geometry_parameters, main_group["params"],
+                                                cfg["train"]["gradient_clip"], options.get("gaussian_gradient_clip"))
+                valid = math.isfinite(norms["gradient_norm"])
                 if valid:
                     optimizer.step()
                     scheduler.step()
                     progress["step"] += 1
-                    metrics.update(total_loss=float(loss.detach()), gradient_norm=float(norm))
+                    metrics.update(total_loss=float(loss.detach()), **norms)
                 else:
                     metrics["skip_reason"] = "non-finite gradient norm"
             elif loss is not None:
@@ -345,10 +429,15 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer):
                 checkpoint()
                 raise FloatingPointError("too many consecutive stage-four updates were skipped")
             finished = progress["step"] >= stop or progress["cursor"] >= limit
-            if finished or stopping[0] or (valid and progress["step"] % options["checkpoint_interval"] == 0):
+            validation_due = validation is not None and (
+                finished or (valid and progress["step"] % options["eval_interval"] == 0)
+            )
+            if validation_due and not stopping[0]:
+                validate_and_select()
+            if finished or stopping[0] or validation_due or (
+                valid and progress["step"] % options["checkpoint_interval"] == 0
+            ):
                 checkpoint()
-            if validation is not None and (finished or (valid and progress["step"] % options["eval_interval"] == 0)):
-                evaluate(model, validation, cfg, args, writer, progress["step"])
             if stopping[0]:
                 return
 
@@ -375,6 +464,9 @@ def main():
             return
         if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
             raise RuntimeError("stage four requires a CUDA device with BF16 support")
+        protected = cfg["stage4"].get("selection") is not None and not args.eval_only
+        if protected and not args.val_root:
+            raise ValueError("geometry checkpoint selection requires an explicit --val-root")
         last = work / "last.pt"
         resume = args.auto_resume and last.is_file()
         path = last if resume else args.init_from
@@ -385,12 +477,36 @@ def main():
         immutable["weight_sha256"] = immutable.pop("weights_sha256")
         immutable["data_manifest_sha256"] = _identity((sampler, validation))
         state = torch.load(path, map_location="cpu", weights_only=False)
+        reference = None
+        if protected:
+            from dataset.enu_dataset import _file_digest
+
+            if args.geometry_reference is not None:
+                reference_path = args.geometry_reference.resolve(strict=True)
+                immutable["geometry_reference_sha256"] = _file_digest(reference_path)
+                if not resume:
+                    reference_state = torch.load(reference_path, map_location="cpu", weights_only=False)
+                    if reference_state["phase"] != "enu_stage3_ray_relative_v2":
+                        raise ValueError("--geometry-reference requires a stage-three checkpoint")
+                    _validate_source(reference_state, cfg, immutable, False)
+                    reference = reference_state["model"]
+            elif resume:
+                reference_hash = state["immutable"].get("geometry_reference_sha256")
+                if reference_hash is None:
+                    raise ValueError("this checkpoint predates geometry selection. Start a new protected run")
+                immutable["geometry_reference_sha256"] = reference_hash
+            elif state["phase"] == "enu_stage3_ray_relative_v2":
+                immutable["geometry_reference_sha256"] = _file_digest(path.resolve(strict=True))
+            else:
+                raise ValueError("initializing from stage four requires the original --geometry-reference")
         _validate_source(state, cfg, immutable, resume)
         model = ENUGaussianModel(args.omega_weights, cfg)
         model.initialize(state)
         model.cuda()
         if args.eval_only:
-            evaluate(model, validation, cfg, args, None, state["progress"]["step"], baseline=args.baseline)
+            _, export = evaluate(model, validation, cfg, args, None, state["progress"]["step"],
+                                 baseline=args.baseline, capture_export=args.export)
+            write_export(cfg, work, export)
             return
         atomic_json(work / "config.json", cfg)
         atomic_json(work / "environment.json", {**provenance, **immutable, "device": torch.cuda.get_device_name(),
@@ -400,7 +516,10 @@ def main():
         writer = (stack.enter_context(Phase1TensorBoard(work, cfg["tensorboard"],
                                                        state["progress"]["cursor"] if resume else 0))
                   if cfg["stage4"]["tensorboard"] else None)
-        train(model, sampler, validation, cfg, args, state if resume else None, immutable, writer)
+        if writer is not None:
+            print(f"[startup] TensorBoard log directory {writer.path.resolve()}", flush=True)
+        train(model, sampler, validation, cfg, args, state if resume else None, immutable, writer,
+              geometry_reference=reference)
 
 
 if __name__ == "__main__":

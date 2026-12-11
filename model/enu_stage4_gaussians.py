@@ -12,6 +12,19 @@ from model.enu_stage3_reconstruction import ENUStage3Reconstructor
 SURFACE_HEADS = ("point_decoder.", "surface_fusion.", "height_head.", "point_head.")
 
 
+def scale_render_gradient(value, gain):
+    if gain == 1.:
+        return value
+    fixed = value.detach()
+    return fixed + gain * (value - fixed) if gain else fixed
+
+
+def gaussian_rgb(rgb, residual, limit=None):
+    if limit is None:
+        return (torch.logit(rgb.clamp(.002, .998)) + 2 * residual.tanh()).sigmoid()
+    return (rgb + limit * residual.tanh()).clamp(0, 1)
+
+
 class ENUGaussianModel(nn.Module):
     def __init__(self, weights, config):
         super().__init__()
@@ -23,17 +36,39 @@ class ENUGaussianModel(nn.Module):
         self.gaussian = nn.Sequential(nn.Linear(52, 64), nn.GELU(), nn.Linear(64, 11))
         nn.init.normal_(self.gaussian[-1].weight, std=1e-3)
         nn.init.zeros_(self.gaussian[-1].bias)
+        self.appearance = None
+        if config["stage4"].get("appearance") == "source":
+            self.appearance = nn.Sequential(nn.Linear(3, 16), nn.GELU(), nn.Linear(16, 3))
+            nn.init.zeros_(self.appearance[-1].weight)
+            nn.init.zeros_(self.appearance[-1].bias)
 
     def initialize(self, state):
         if state["phase"] == "enu_stage4_gaussians_v1":
-            self.geometry.load_trainable_state(state["model"]["geometry"])
+            self.load_inherited_geometry(state["model"]["geometry"])
             self.gaussian.load_state_dict(state["model"]["gaussian"])
+            if self.appearance is not None and "appearance" in state["model"]:
+                self.appearance.load_state_dict(state["model"]["appearance"])
         else:
-            self.geometry.load_trainable_state(state["model"])
+            self.load_inherited_geometry(state["model"])
         if self.mode != "shared":
             for name, parameter in self.geometry.named_parameters():
                 trainable = self.mode == "joint" and name.startswith(SURFACE_HEADS)
                 parameter.requires_grad_(trainable)
+
+    @torch.no_grad()
+    def load_inherited_geometry(self, state):
+        weights = dict(self.geometry.named_parameters())
+        if state.keys() != set(self.geometry_keys):
+            raise ValueError("the inherited geometry tensor keys differ")
+        for name in self.geometry_keys:
+            if weights[name].shape != state[name].shape:
+                raise ValueError(f"the inherited geometry tensor shape differs for {name}")
+            weights[name].copy_(state[name])
+
+    def gaussian_parameters(self):
+        yield from self.gaussian.parameters()
+        if self.appearance is not None:
+            yield from self.appearance.parameters()
 
     def train(self, mode=True):
         super().train(mode)
@@ -44,8 +79,11 @@ class ENUGaussianModel(nn.Module):
     def trainable_state(self):
         # Stage-four checkpoints carry every inherited delta, including frozen deltas.
         weights = dict(self.geometry.named_parameters())
-        return {"geometry": {name: weights[name].detach() for name in self.geometry_keys},
-                "gaussian": self.gaussian.state_dict()}
+        state = {"geometry": {name: weights[name].detach() for name in self.geometry_keys},
+                 "gaussian": self.gaussian.state_dict()}
+        if self.appearance is not None:
+            state["appearance"] = self.appearance.state_dict()
+        return state
 
     def prepare_surface(self, inputs, cameras):
         with torch.set_grad_enabled(torch.is_grad_enabled() and self.mode != "frozen"):
@@ -55,15 +93,18 @@ class ENUGaussianModel(nn.Module):
                                                 return_rpc_surface=True, return_features=True)
         return encoded, affine, surface
 
-    def predict_field(self, inputs, surface, source_indices, options, *, similarity=None, learned=True):
+    def predict_field(self, inputs, surface, source_indices, options, *, similarity=None, learned=True,
+                      appearance_stats=None):
         centers = surface["points"] if options["center"] == "final" else surface["rpc_points"]
         validity = surface["valid"] if options["center"] == "final" else surface["rpc_valid"]
         if similarity is not None:
             centers = similarity.inverse(centers)
+        centers = scale_render_gradient(centers, options.get("center_grad_gain", 1.))
         side = centers.shape[1]
         colors = F.interpolate(inputs["images"][0].float(), size=(side, side), mode="bilinear",
                                align_corners=False).permute(0, 2, 3, 1)
-        features = surface["features"].permute(0, 2, 3, 1)
+        features = scale_render_gradient(surface["features"], options.get("feature_grad_gain", 1.))
+        features = features.permute(0, 2, 3, 1)
         selected, steps = [], []
         for position, view in enumerate(source_indices):
             quota = options["max_gaussians"] // len(source_indices) + (
@@ -96,9 +137,15 @@ class ENUGaussianModel(nn.Module):
         scales = (scale_ref * raw[:, :3].tanh().exp()).clamp(.15, 8.)
         quats = F.normalize(raw[:, 3:7].tanh() * .5 + points.new_tensor((1., 0., 0., 0.)), dim=-1)
         alpha = (raw[:, 7] + math.log(2 / 3)).sigmoid()
-        logit = torch.logit(rgb.clamp(.002, .998))
-        rgb = (logit + 2 * raw[:, 8:].tanh()).sigmoid()
-        return {"means": points, "scales": scales, "quats": quats, "alpha": alpha, "rgb": rgb}, scale_ref
+        color_raw = self.appearance(rgb).float() if self.appearance is not None and learned else raw[:, 8:]
+        limit = options.get("color_limit")
+        color = gaussian_rgb(rgb, color_raw, limit)
+        if appearance_stats is not None:
+            delta = color - rgb
+            mean = delta.detach().mean(dim=0)
+            appearance_stats.update(color_deviation=delta.abs().mean(), rgb_delta_r=float(mean[0]),
+                                    rgb_delta_g=float(mean[1]), rgb_delta_b=float(mean[2]))
+        return {"means": points, "scales": scales, "quats": quats, "alpha": alpha, "rgb": color}, scale_ref
 
 
 def _sample_grid(valid, quota):

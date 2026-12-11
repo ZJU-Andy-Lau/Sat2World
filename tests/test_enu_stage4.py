@@ -1,16 +1,94 @@
 import tempfile
 import unittest
+from copy import deepcopy
 
 import torch
 
+from engine.stage4_selection import select_render_checkpoint
 from geometry.enu_rpc import CropCamera
 from loss.enu_stage4_objective import photo_objective
+from model.enu_stage4_gaussians import ENUGaussianModel, gaussian_rgb, scale_render_gradient
 from render.enu_gaussian_io import export_field, load_render_export
 from render.enu_gaussians import fit_render_camera, given_pinhole, render_gaussians
+from scripts.stage4_3dgs import clip_training_gradients
 from test_enu_pipeline import linear_rpc
 
 
 class Stage4Test(unittest.TestCase):
+    def test_source_color_bounds_and_render_gradient_routing(self):
+        rgb = torch.tensor([[0., .5, 1.]])
+        residual = torch.tensor([[-10., 10., 10.]], requires_grad=True)
+        neutral = gaussian_rgb(rgb, torch.zeros_like(residual), .04)
+        torch.testing.assert_close(neutral, rgb, atol=0, rtol=0)
+        color = gaussian_rgb(rgb, residual, .04)
+        self.assertTrue(bool(((color >= 0) & (color <= 1)).all()))
+        self.assertLessEqual(float((color - rgb).abs().max()), .040001)
+        x = torch.tensor([2., 3.], requires_grad=True)
+        routed = scale_render_gradient(x, .1)
+        torch.testing.assert_close(routed, x)
+        (2 * x + routed).sum().backward()
+        torch.testing.assert_close(x.grad, torch.tensor([2.1, 2.1]))
+        self.assertFalse(scale_render_gradient(x, 0.).requires_grad)
+
+    def test_separate_clipping_preserves_the_render_head_update(self):
+        geometry = torch.nn.Parameter(torch.ones(1))
+        gaussian = torch.nn.Parameter(torch.ones(1))
+        geometry.grad = torch.tensor([600.])
+        gaussian.grad = torch.tensor([.1])
+        metrics = clip_training_gradients([geometry], [gaussian], 1., 1.)
+        self.assertEqual(metrics["geometry_gradient_norm"], 600.)
+        self.assertAlmostEqual(metrics["gaussian_gradient_norm"], .1)
+        torch.testing.assert_close(geometry.grad, torch.tensor([1.]))
+        torch.testing.assert_close(gaussian.grad, torch.tensor([.1]))
+
+    def test_protected_rgb_is_independent_of_surface_features(self):
+        model = ENUGaussianModel.__new__(ENUGaussianModel)
+        torch.nn.Module.__init__(model)
+        model.gaussian = torch.nn.Linear(52, 11, bias=False)
+        model.appearance = torch.nn.Linear(3, 3, bias=False)
+        with torch.no_grad():
+            model.gaussian.weight.fill_(.05)
+            model.appearance.weight.fill_(.2)
+        row, col = torch.meshgrid(torch.arange(4.), torch.arange(4.), indexing="ij")
+        points = torch.stack((col, row, torch.zeros_like(row)), dim=-1)[None]
+        inputs = {"images": torch.full((1, 1, 3, 4, 4), .5)}
+        features = torch.zeros((1, 48, 4, 4), requires_grad=True)
+        surface = {"points": points, "valid": torch.ones((1, 4, 4), dtype=torch.bool), "features": features}
+        options = dict(center="final", max_gaussians=16, color_limit=.04, feature_grad_gain=0.)
+        original, _ = model.predict_field(inputs, surface, [0], options)
+        shifted, _ = model.predict_field(inputs, {**surface, "features": features + 1.}, [0], options)
+        torch.testing.assert_close(original["rgb"], shifted["rgb"], atol=0, rtol=0)
+        self.assertFalse(torch.equal(original["scales"], shifted["scales"]))
+        (original["rgb"].sum() + original["scales"].sum()).backward()
+        self.assertIsNone(features.grad)
+        self.assertGreater(float(model.appearance.weight.grad.norm()), 0.)
+        self.assertGreater(float(model.gaussian.weight.grad.norm()), 0.)
+
+    def test_checkpoint_rejects_regressed_geometry_or_changed_support(self):
+        opts = dict(mean_error_tolerance=.02, target_error_tolerance=.12, geometry_support_drop=.005,
+                    alpha_coverage_drop=.02, psnr_tolerance_db=0., ssim_tolerance=.002)
+        a = dict(scene=0, target_view=2, source_views=[0, 1, 3], render_valid=1.,
+                 psnr=19., ssim=.54, geometry_valid=.99, alpha_coverage=.99, image_support=.82,
+                 geometry_mask_sha256="fixed",
+                 affine_error_px=1.6, height_error_m=2.5, xy_error_m=.6, point_error_m=2.6)
+        reference = {"targets": [a, dict(a, scene=1), dict(scene=2, render_valid=0.)]}
+        candidate = deepcopy(reference)
+        candidate["targets"][0]["psnr"] += .3
+        candidate["targets"][1]["height_error_m"] *= .95
+        self.assertTrue(select_render_checkpoint(reference, candidate, opts)["accepted"])
+        changed = deepcopy(candidate)
+        changed["targets"][1]["height_error_m"] *= 1.3
+        self.assertFalse(select_render_checkpoint(reference, changed, opts)["accepted"])
+        changed = deepcopy(candidate)
+        changed["targets"][0]["render_valid"] = 0.
+        self.assertFalse(select_render_checkpoint(reference, changed, opts)["accepted"])
+        changed = deepcopy(candidate)
+        changed["targets"][1]["image_support"] += .01
+        self.assertFalse(select_render_checkpoint(reference, changed, opts)["accepted"])
+        changed = deepcopy(candidate)
+        changed["targets"][1]["geometry_mask_sha256"] = "same count, different pixels"
+        self.assertFalse(select_render_checkpoint(reference, changed, opts)["accepted"])
+
     def test_camera_controls_and_masked_photometric_loss(self):
         camera = CropCamera(linear_rpc(.2, -.1), torch.eye(3, dtype=torch.float64))
         for mode in ("affine", "rpc"):
