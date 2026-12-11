@@ -11,6 +11,7 @@ from model.enu_stage3_reconstruction import ENUStage3Reconstructor
 
 
 SURFACE_HEADS = ("point_decoder.", "surface_fusion.", "height_head.", "point_head.")
+OPACITY_PRIOR = .4
 
 
 def scale_render_gradient(value, gain):
@@ -24,6 +25,12 @@ def gaussian_rgb(rgb, residual, limit=None):
     if limit is None:
         return (torch.logit(rgb.clamp(.002, .998)) + 2 * residual.tanh()).sigmoid()
     return (rgb + limit * residual.tanh()).clamp(0, 1)
+
+
+def gaussian_opacity(residual, limit=None):
+    if limit is None:
+        return (residual + math.log(2 / 3)).sigmoid()
+    return OPACITY_PRIOR + limit * residual.tanh()
 
 
 class LocalGaussianDecoder(nn.Module):
@@ -216,9 +223,10 @@ class ENUGaussianModel(nn.Module):
         shape_raw = raw[:, :8]
         if latent is not None:
             shape_raw = shape_raw + self.local_decoder.shape(torch.cat((attributes, latent), dim=-1)).float()
-        scales = (scale_ref * shape_raw[:, :3].tanh().exp()).clamp(.15, 8.)
-        quats = F.normalize(shape_raw[:, 3:7].tanh() * .5 + points.new_tensor((1., 0., 0., 0.)), dim=-1)
-        alpha = (shape_raw[:, 7] + math.log(2 / 3)).sigmoid()
+        shape_delta = options.get("shape_residual_limit", 1.) * shape_raw[:, :7].tanh()
+        scales = (scale_ref * shape_delta[:, :3].exp()).clamp(.15, 8.)
+        quats = F.normalize(shape_delta[:, 3:7] * .5 + points.new_tensor((1., 0., 0., 0.)), dim=-1)
+        alpha = gaussian_opacity(shape_raw[:, 7], options.get("opacity_limit"))
         color_residual = raw[:, 8:]
         if self.appearance is not None and learned:
             color_residual = self.appearance(rgb).float()
@@ -229,7 +237,9 @@ class ENUGaussianModel(nn.Module):
             delta = color - rgb
             mean = delta.detach().mean(dim=0)
             appearance_stats.update(color_deviation=delta.abs().mean(), rgb_delta_r=float(mean[0]),
-                                    rgb_delta_g=float(mean[1]), rgb_delta_b=float(mean[2]))
+                                    rgb_delta_g=float(mean[1]), rgb_delta_b=float(mean[2]),
+                                    gaussian_opacity_mean=float(alpha.detach().mean()),
+                                    opacity_deviation=(alpha - OPACITY_PRIOR).abs().mean())
         return {"means": points, "scales": scales, "quats": quats, "alpha": alpha, "rgb": color}, scale_ref
 
 

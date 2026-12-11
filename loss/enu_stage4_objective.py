@@ -128,9 +128,12 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
     except UnusableRender as error:
         return total, {**metrics, "render_valid": 0., "render_failure": str(error)}, None
     color_deviation = appearance_stats.pop("color_deviation")
+    opacity_deviation = appearance_stats.pop("opacity_deviation")
     metrics.update(camera.fit, **render_metrics, **appearance_stats, render_valid=1., gaussians=len(field["means"]),
-                   render_loss=float(photo.detach()), color_deviation=float(color_deviation.detach()))
-    photo = photo + options.get("color_anchor_weight", 0.) * color_deviation
+                   render_loss=float(photo.detach()), color_deviation=float(color_deviation.detach()),
+                   opacity_deviation=float(opacity_deviation.detach()))
+    photo = (photo + options.get("color_anchor_weight", 0.) * color_deviation
+             + options.get("opacity_anchor_weight", 0.) * opacity_deviation)
     if not train:
         metrics.update(target_height_metrics(image, sample["render_target"], sample, support, cfg["data"]))
     weight = options["render_weight"] * min(1., (update + 1) / options["render_warmup"])

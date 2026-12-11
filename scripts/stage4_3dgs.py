@@ -24,7 +24,7 @@ from engine.enu_ddp import SceneCursors, SceneSamples, _scene_loader, _stop_sign
 from engine.phase1_tensorboard import Phase1TensorBoard
 from engine.stage4_selection import select_render_checkpoint, validate_selection_options
 from loss.enu_stage4_objective import stage4_objective
-from model.enu_stage4_gaussians import ENUGaussianModel
+from model.enu_stage4_gaussians import ENUGaussianModel, OPACITY_PRIOR
 from render.enu_gaussian_io import export_field
 from render.enu_gaussians import UnusableRender, fit_render_camera
 from scripts.phase1_match import (append_event, atomic_json, enu_data_config, phase_name, run_metadata,
@@ -89,14 +89,18 @@ def load_config(path):
             or not 0 < stage4["min_support"] <= 1):
         raise ValueError("invalid stage-four configuration")
     limit = stage4.get("color_limit")
+    opacity_limit = stage4.get("opacity_limit")
+    shape_limit = stage4.get("shape_residual_limit", 1.)
     appearance = stage4.get("appearance", "coupled")
     if (appearance not in ("coupled", "source", "fine_rgb", "multiview")
             or (limit is not None and not 0 < limit <= 1)
             or (appearance in ("source", "fine_rgb", "multiview") and limit is None)
+            or (opacity_limit is not None and not 0 < opacity_limit < OPACITY_PRIOR)
+            or not 0 < shape_limit <= 1
             or any(not 0 <= stage4.get(key, 1.) <= 1
                    for key in ("feature_grad_gain", "center_grad_gain"))
-            or not math.isfinite(stage4.get("color_anchor_weight", 0.))
-            or stage4.get("color_anchor_weight", 0.) < 0):
+            or any(not math.isfinite(stage4.get(key, 0.)) or stage4.get(key, 0.) < 0
+                   for key in ("color_anchor_weight", "opacity_anchor_weight"))):
         raise ValueError("invalid stage-four appearance or rendering gradient settings")
     gaussian_clip = stage4.get("gaussian_gradient_clip")
     if gaussian_clip is not None and (not math.isfinite(gaussian_clip) or gaussian_clip <= 0):

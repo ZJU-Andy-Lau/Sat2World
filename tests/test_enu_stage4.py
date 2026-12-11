@@ -9,7 +9,7 @@ from geometry.enu_rpc import CropCamera
 from geometry.phase1_geometry import GRID
 from loss.enu_stage4_objective import photo_objective
 from model.enu_stage4_gaussians import (ENUGaussianModel, LocalGaussianDecoder, MultiviewGaussianDecoder,
-                                       gaussian_rgb, scale_render_gradient)
+                                       gaussian_opacity, gaussian_rgb, scale_render_gradient)
 from render.enu_gaussian_io import export_field, load_render_export
 from render.enu_gaussians import fit_render_camera, given_pinhole, render_gaussians
 from scripts.stage4_3dgs import clip_training_gradients
@@ -42,6 +42,30 @@ class Stage4Test(unittest.TestCase):
         self.assertAlmostEqual(metrics["gaussian_gradient_norm"], .1)
         torch.testing.assert_close(geometry.grad, torch.tensor([1.]))
         torch.testing.assert_close(gaussian.grad, torch.tensor([.1]))
+
+    def test_opacity_limit_retains_prior_and_local_gradients(self):
+        logits = torch.tensor([-100., -.5, 0., .5, 100.], requires_grad=True)
+        limited = gaussian_opacity(logits, .04)
+        torch.testing.assert_close(limited[[0, 2, 4]], torch.tensor([.36, .4, .44]))
+        torch.testing.assert_close(gaussian_opacity(logits)[2], limited[2])
+        limited.sum().backward()
+        self.assertTrue(bool((logits.grad[1:4] > 0).all()))
+
+    def test_coverage_penalty_includes_partially_transparent_supported_pixels(self):
+        alpha = torch.full((8, 8), .8, requires_grad=True)
+        target = torch.ones(3, 8, 8)
+        mask = torch.ones((8, 8), dtype=torch.bool)
+        coverage = mask.clone()
+        coverage[:, 4:] = False
+        scale = torch.ones(1, 3)
+        options = dict(min_support=.25, alpha_floor=.9, ssim_weight=.2, coverage_weight=.3, scale_weight=.005)
+        loss, metrics, _, _ = photo_objective({"rgb": target, "alpha": alpha}, target, mask, coverage,
+                                               scale, scale, options)
+        self.assertAlmostEqual(metrics["coverage_loss"], .01, places=6)
+        self.assertEqual(metrics["alpha_coverage"], 1.)
+        loss.backward()
+        self.assertTrue(bool((alpha.grad[:, :4] < 0).all()))
+        self.assertEqual(float(alpha.grad[:, 4:].abs().max()), 0.)
 
     def test_protected_rgb_is_independent_of_surface_features(self):
         model = ENUGaussianModel.__new__(ENUGaussianModel)
@@ -162,7 +186,8 @@ class Stage4Test(unittest.TestCase):
         patches = torch.randn((1, GRID * GRID, 2048), requires_grad=True)
         images = torch.full((1, 1, 3, 4, 4), .5)
         surface = {"points": points, "valid": torch.ones((1, 4, 4), dtype=torch.bool), "multiview_tokens": patches}
-        options = dict(center="final", max_gaussians=16, color_limit=.04, feature_grad_gain=0., center_grad_gain=.1)
+        options = dict(center="final", max_gaussians=16, color_limit=.04, opacity_limit=.04,
+                       shape_residual_limit=.15, feature_grad_gain=0., center_grad_gain=.1)
 
         reference, initial_scale = model.predict_field({"images": images}, surface, [0], options, learned=False)
         initial, _ = model.predict_field({"images": images}, surface, [0], options)
@@ -183,6 +208,8 @@ class Stage4Test(unittest.TestCase):
             self.assertFalse(torch.equal(output[name], shifted_tokens[name]), name)
             self.assertFalse(torch.equal(output[name], shifted_rgb[name]), name)
         self.assertLessEqual(float((output["rgb"] - .5).abs().max()), .040001)
+        self.assertLessEqual(float((output["alpha"] - .4).abs().max()), .040001)
+        self.assertLessEqual(float((output["scales"] / initial_scale).log().abs().max()), .150001)
         sum(value.sum() for value in output.values()).backward()
         self.assertIsNone(patches.grad)
         torch.testing.assert_close(points.grad, torch.full_like(points, .1))
