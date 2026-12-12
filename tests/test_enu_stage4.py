@@ -54,6 +54,20 @@ class Stage4Test(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "different data inputs or sampler options"):
                     _stage4_data(args, cfg)
 
+    def test_raw_raster_index_is_rejected_without_rebuilding_or_overwriting_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "raster-index.json"
+            payload = '{"manifest_version":1,"index_stamps":{},"scenes":[]}'
+            path.write_text(payload)
+            args = SimpleNamespace(prepared_data=path, data_root=folder, val_root=None, dataset_fingerprint=None,
+                                   source_views=None, crops_per_scene=2, val_crops=6, eval_only=False, camera_check=False)
+            cfg = {"seed": 42, "data": {}, "stage4": {"protocol": "heldout", "render_side": 512}}
+            with patch("scripts.stage4_3dgs._distributed_manifest", side_effect=AssertionError("unexpected source scan")):
+                for args.preflight_only in (False, True):
+                    with self.assertRaisesRegex(ValueError, "is a TIFF scene index"):
+                        _stage4_data(args, cfg)
+            self.assertEqual(path.read_text(), payload)
+
     def test_source_color_bounds_and_render_gradient_routing(self):
         rgb = torch.tensor([[0., .5, 1.]])
         residual = torch.tensor([[-10., 10., 10.]], requires_grad=True)

@@ -696,6 +696,26 @@ def _stage4_data(args, cfg):
     }
     # Normalize tuples and lists before comparing the saved JSON request.
     request = json.loads(json.dumps(request))
+    snapshot = None
+    if not args.preflight_only:
+        print(f"[startup][prepared-data] loading {path}", flush=True)
+    try:
+        with path.open(encoding="utf-8") as stream:
+            snapshot = json.load(stream)
+    except FileNotFoundError:
+        pass
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid prepared dataset JSON at {path}. Use a new path with --preflight-only.") from error
+    else:
+        if isinstance(snapshot, dict) and {"manifest_version", "index_stamps"} <= snapshot.keys():
+            raise ValueError(
+                f"{path} is a TIFF scene index, not a --prepared-data snapshot. "
+                "Keep the scene index and use --preflight-only --prepared-data with a new .prepared.json path."
+            )
+        if (not isinstance(snapshot, dict) or snapshot.get("version") != 1
+                or not {"request", "manifest", "train", "validation"} <= snapshot.keys()):
+            raise ValueError(f"Invalid prepared dataset format at {path}. Use a new path with --preflight-only.")
+
     if args.preflight_only:
         train, val, manifest = _distributed_manifest(args, cfg)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -706,13 +726,9 @@ def _stage4_data(args, cfg):
         print(f"[startup][prepared-data] saved {path} ({len(train)} crops per epoch)", flush=True)
         return train, val, manifest
 
-    print(f"[startup][prepared-data] loading {path}", flush=True)
-    try:
-        with path.open(encoding="utf-8") as stream:
-            snapshot = json.load(stream)
-    except FileNotFoundError as error:
-        raise ValueError(f"Prepared dataset {path} is missing. Run --preflight-only with --prepared-data first.") from error
-    if snapshot["version"] != 1 or snapshot["request"] != request:
+    if snapshot is None:
+        raise ValueError(f"Prepared dataset {path} is missing. Run --preflight-only with --prepared-data first.")
+    if snapshot["request"] != request:
         raise ValueError(f"Prepared dataset {path} has different data inputs or sampler options. Run preflight again.")
     train = Stage4Sampler.from_prepared_state(snapshot["train"])
     val = Stage4Sampler.from_prepared_state(snapshot["validation"]) if snapshot["validation"] is not None else None
