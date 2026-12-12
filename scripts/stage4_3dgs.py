@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 from contextlib import ExitStack
+from datetime import timedelta
 import faulthandler
 import fcntl
 import hashlib
@@ -58,6 +59,8 @@ def parse_args():
     parser.add_argument("--refresh-data-index", action="store_true")
     parser.add_argument("--dataset-fingerprint", choices=("stat", "sha256"))
     parser.add_argument("--preflight-only", action="store_true", help="Build the full stage-four data manifest and exit")
+    parser.add_argument("--prepared-data", type=Path,
+                        help="With --preflight-only, save a prepared dataset. During training, reuse that fixed snapshot.")
     parser.add_argument("--mode", choices=("frozen", "joint", "shared"))
     parser.add_argument("--protocol", choices=("heldout", "same_group"))
     parser.add_argument("--projection", choices=("pinhole", "affine", "rpc"))
@@ -81,6 +84,8 @@ def parse_args():
         parser.error("epochs, maximum updates and accumulation steps must be positive")
     if args.all_scenes and (args.val_root or args.eval_only or args.camera_check):
         parser.error("--all-scenes disables validation; omit it when evaluating or using --val-root")
+    if args.prepared_data and args.refresh_data_index and not args.preflight_only:
+        parser.error("rebuild --prepared-data with --preflight-only before training on a refreshed index")
     if args.max_gaussians is not None and args.max_gaussians < 5:
         parser.error("the Gaussian budget must cover at least five views")
     if args.baseline and not args.eval_only:
@@ -675,6 +680,51 @@ def _distributed_manifest(args, cfg):
     return train, validation, manifest
 
 
+def _stage4_data(args, cfg):
+    path = args.prepared_data
+    if path is None:
+        return _distributed_manifest(args, cfg)
+    options = cfg["stage4"]
+    request = {
+        "data_root": os.path.abspath(os.path.expanduser(args.data_root)),
+        "val_root": os.path.abspath(os.path.expanduser(args.val_root)) if args.val_root else None,
+        "data": enu_data_config(cfg), "seed": cfg["seed"], "fingerprint": args.dataset_fingerprint or "stat",
+        "protocol": options["protocol"], "render_side": options["render_side"], "source_views": args.source_views,
+        "crops_per_scene": args.crops_per_scene, "val_crops": args.val_crops,
+        "single_source": options.get("cross_view_render_weight", 0.) > 0,
+        "validate_on_training_root": not args.val_root and (args.eval_only or args.camera_check),
+    }
+    # Normalize tuples and lists before comparing the saved JSON request.
+    request = json.loads(json.dumps(request))
+    if args.preflight_only:
+        train, val, manifest = _distributed_manifest(args, cfg)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(path, {"version": 1, "request": request, "manifest": manifest,
+                           "train": train.prepared_state(manifest["train_root"]),
+                           "validation": val.prepared_state(manifest["val_root"] or manifest["train_root"])
+                           if val is not None else None})
+        print(f"[startup][prepared-data] saved {path} ({len(train)} crops per epoch)", flush=True)
+        return train, val, manifest
+
+    print(f"[startup][prepared-data] loading {path}", flush=True)
+    try:
+        with path.open(encoding="utf-8") as stream:
+            snapshot = json.load(stream)
+    except FileNotFoundError as error:
+        raise ValueError(f"Prepared dataset {path} is missing. Run --preflight-only with --prepared-data first.") from error
+    if snapshot["version"] != 1 or snapshot["request"] != request:
+        raise ValueError(f"Prepared dataset {path} has different data inputs or sampler options. Run preflight again.")
+    train = Stage4Sampler.from_prepared_state(snapshot["train"])
+    val = Stage4Sampler.from_prepared_state(snapshot["validation"]) if snapshot["validation"] is not None else None
+    manifest = snapshot["manifest"]
+    if (len(train) != manifest["train_crops_per_epoch"]
+            or [scene.scene_id for scene, *_ in train.scenes] != manifest["train_scene_ids"]
+            or manifest["validation_enabled"] != (val is not None)):
+        raise ValueError(f"Prepared dataset {path} does not match its manifest. Run preflight again.")
+    print(f"[startup][prepared-data] hit {path} ({len(train)} crops per epoch)", flush=True)
+    return train, val, manifest
+
+
 def _distributed_errors(cfg, stats, extra):
     return _distributed_scene_errors(cfg, stats, extra) if stats is not None else {}
 
@@ -688,7 +738,7 @@ def _distributed_main(args, cfg, stack):
         print(f"[startup] Initializing {world_size} NCCL ranks for {args.config}", flush=True)
     runtime = init_distributed()
     device = runtime["device"]
-    control = cpu_control_group()
+    control = cpu_control_group(timeout=timedelta(hours=2))
 
     def primary(function):
         return primary_result(function, group=control)
@@ -717,8 +767,8 @@ def _distributed_main(args, cfg, stack):
 
     resume_path = primary(prepare_work)
     if is_main_process():
-        print(f"[startup] Indexing training data at {args.data_root}", flush=True)
-    sampler, validation, manifest = primary(lambda: _distributed_manifest(args, cfg))
+        print(f"[startup] Preparing training data at {args.data_root}", flush=True)
+    sampler, validation, manifest = primary(lambda: _stage4_data(args, cfg))
 
     def persist_data():
         prefix = "evaluation_" if args.eval_only else "preflight_" if args.preflight_only and resume_path else ""
@@ -925,7 +975,8 @@ def main():
         cfg["train"]["max_epochs"] = args.epochs
     cfg["stage4"].update(source_views=args.source_views, crops_per_scene=args.crops_per_scene, val_crops=args.val_crops)
     distributed = (args.distributed or int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.precision != "auto"
-                   or args.all_scenes or args.accumulate_steps or args.preflight_only or args.dataset_fingerprint)
+                   or args.all_scenes or args.accumulate_steps or args.preflight_only or args.dataset_fingerprint
+                   or args.prepared_data)
     try:
         if distributed:
             with ExitStack() as stack:

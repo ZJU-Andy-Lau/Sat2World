@@ -1,9 +1,10 @@
 """Online ENU crops with a separately described rendering target."""
 
+from shapely import wkb
 import torch
 
 from dataset.enu_epoch_dataset import EpochENUSampler
-from dataset.io import read_image_tif
+from dataset.io import _manifest_dict_to_scenes, _scenes_to_manifest_dict, read_image_tif
 from dataset.phase1_dataset import UnusableCrop
 from geometry.enu_rpc import dense_pixel_grid
 from geometry.phase1_geometry import SIZE
@@ -20,6 +21,43 @@ class Stage4Sampler(EpochENUSampler):
         super().__init__(scenes, config, seed, 0, crops_per_scene=crops_per_scene)
         if limit is not None:
             self.count = min(self.count, limit)
+
+    def prepared_state(self, root):
+        """Persist startup geometry without writing any RGB, DSM or RPC contents."""
+        return {
+            "index": _scenes_to_manifest_dict(root, [scene for scene, *_ in self.scenes]),
+            "config": self.config, "seed": self.seed, "count": self.count,
+            "ground_height_quantile": self.ground_height_quantile,
+            "protocol": self.protocol, "render_side": self.render_side, "single_source": self.single_source,
+            "excluded_scenes": self.excluded_scenes,
+            "crop_regions": {
+                scene.scene_id: {"candidate_ids": [view.view_id for view in candidates], "height": height,
+                                 "regions": {view: polygon.wkb_hex for view, polygon in regions.items()},
+                                 "sizes": [sizes.start, sizes.stop]}
+                for scene, candidates, height, regions, sizes in self.scenes
+            },
+        }
+
+    @classmethod
+    def from_prepared_state(cls, state):
+        """Restore a prepared sampler without touching individual dataset files."""
+        sampler = cls.__new__(cls)
+        sampler.config = state["config"]
+        sampler.seed, sampler.count = state["seed"], state["count"]
+        sampler.ground_height_quantile = state["ground_height_quantile"]
+        sampler.protocol, sampler.render_side = state["protocol"], state["render_side"]
+        sampler.single_source, sampler.excluded_scenes = state["single_source"], state["excluded_scenes"]
+        index = state["index"]
+        sampler.scenes = []
+        for scene in _manifest_dict_to_scenes(index["root"], index):
+            crop = state["crop_regions"][str(scene.scene_id)]
+            views = {view.view_id: view for view in scene.views}
+            candidates = tuple(views[view] for view in crop["candidate_ids"])
+            regions = {int(view): wkb.loads(polygon, hex=True) for view, polygon in crop["regions"].items()}
+            sampler.scenes.append((scene, candidates, crop["height"], regions, range(*crop["sizes"])))
+        if not sampler.scenes or sampler.count < 1:
+            raise ValueError("prepared dataset has no usable scenes")
+        return sampler
 
     def training_sample(self, epoch, slot, cursor, *, paired=False):
         try:

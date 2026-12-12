@@ -2,12 +2,15 @@ import math
 import tempfile
 import unittest
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from shapely.geometry import box
 import torch
 
-from dataset.enu_stage4_dataset import _coverage
+from dataset.enu_stage4_dataset import Stage4Sampler, _coverage
+from dataset.io import SceneRecord, ViewRecord
 from engine.stage4_selection import select_render_checkpoint
 from geometry.enu_rpc import CropCamera
 from geometry.phase1_geometry import GRID, SIZE
@@ -17,11 +20,40 @@ from model.enu_stage4_gaussians import (ENUGaussianModel, LocalGaussianDecoder, 
 from model.enu_stage3_reconstruction import ENUStage3Reconstructor
 from render.enu_gaussian_io import export_field, load_render_export
 from render.enu_gaussians import UnusableRender, fit_render_camera, given_pinhole, low_angle_camera, render_gaussians
-from scripts.stage4_3dgs import clip_training_gradients
+from scripts.stage4_3dgs import _stage4_data, clip_training_gradients
 from test_enu_pipeline import linear_rpc
 
 
 class Stage4Test(unittest.TestCase):
+    def test_prepared_data_preserves_sampler_and_skips_source_access(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "unmounted"
+            args = SimpleNamespace(prepared_data=Path(folder) / "prepared.json", preflight_only=True,
+                                   data_root=str(root), val_root=None, dataset_fingerprint=None,
+                                   source_views=None, crops_per_scene=2, val_crops=6, eval_only=False, camera_check=False)
+            cfg = {"seed": 42, "data": {"views": [4, 5]},
+                   "stage4": {"protocol": "heldout", "render_side": 512, "cross_view_render_weight": .15}}
+            paths = [str(root / name) for name in ("rgb", "dsm", "rpc")]
+            views = [ViewRecord(17, number, *paths, (512, 512)) for number in range(5)]
+            regions = {view.view_id: box(view.view_id, 0, view.view_id + 2, 3) for view in views[:-1]}
+            with patch("dataset.enu_epoch_dataset._center_regions", return_value=(23., regions)):
+                sampler = Stage4Sampler([SceneRecord(17, views)], cfg["data"], 42, 2, "heldout", 512,
+                                       single_source=True)
+            manifest = {"train_root": str(root), "train_crops_per_epoch": 2, "train_scene_ids": [17],
+                        "validation_enabled": False, "source_stat": {paths[0]: [13, 23]}}
+            with patch("scripts.stage4_3dgs._distributed_manifest", return_value=(sampler, None, manifest)):
+                _stage4_data(args, cfg)
+            args.preflight_only = False
+            with patch("scripts.stage4_3dgs._distributed_manifest", side_effect=AssertionError("unexpected source scan")):
+                restored, validation, restored_manifest = _stage4_data(args, cfg)
+                self.assertIsNone(validation)
+                self.assertEqual(restored_manifest, manifest)
+                self.assertEqual(restored.scenes, sampler.scenes)
+                self.assertEqual(vars(restored), vars(sampler))
+                args.crops_per_scene += 1
+                with self.assertRaisesRegex(ValueError, "different data inputs or sampler options"):
+                    _stage4_data(args, cfg)
+
     def test_source_color_bounds_and_render_gradient_routing(self):
         rgb = torch.tensor([[0., .5, 1.]])
         residual = torch.tensor([[-10., 10., 10.]], requires_grad=True)

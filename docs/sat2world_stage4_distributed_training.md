@@ -45,6 +45,25 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 
 可从本机使用 SSH 将服务器 6010 端口转发到本地，然后访问 `http://127.0.0.1:6010`。
 
+## 慢 NAS 上一次预检，多次启动
+
+对于固定的训练数据，先用普通 Python 执行一次预检，将 TIFF 索引、合格场景、RPC 裁块可用范围和源文件指纹写入完整快照。直接运行预检可以在作业开始前完成耗时 I/O，避免其他 rank 在 Gloo 中等待。
+
+```bash
+PREPARED=./work_dirs/enu_data_index/JAX_train_stage4_512.prepared.json
+
+python -u -m scripts.stage4_3dgs \
+  --preflight-only \
+  --config default_configs/enu_stage4_3dgs_512_full_4090.yaml \
+  --data-root ./data/JAX_train --all-scenes --crops-per-scene 2 \
+  --prepared-data "$PREPARED" \
+  --work-dir ./work_dirs/preflight_stage4_jax_512
+```
+
+预检成功后，正式训练和后续续训都在原启动命令中加入 `--prepared-data "$PREPARED"`。保持相同的数据路径、分辨率、采样和指纹参数。该参数允许跳过整个数据准备过程的逐文件检查。实际训练仍从原数据根读取 RGB、DSM 和 RPC。若源数据或采样设置有变，重新执行上述预检。需要同时重建 TIFF 索引时，可在该预检命令上另加 `--refresh-data-index`。
+
+快照沿用原 `data_manifest.json`，因此同一数据的现有 `last.pt` 可以正常通过数据清单校验。阶段四 Gloo 控制组超时与 NCCL 对齐为两小时，作为普通启动路径和其他控制操作的额外余量。使用已准备好的快照可直接避免长时间的启动广播等待。
+
 ## 更换节点后排查数据索引
 
 索引按真实数据根绝对路径查找。即使 JSON 文件不变，命中前仍会检查数据根、场景目录、视图目录和 RGB 文件的元数据，包括大小、mtime 和 ctime。索引只缓存路径与 TIFF 尺寸。运行清单还会单独计算 RGB、DSM、RPC 的文件指纹。

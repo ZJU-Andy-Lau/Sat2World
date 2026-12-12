@@ -34,10 +34,10 @@ def check_single_node(world_size):
                          "Check CUDA_VISIBLE_DEVICES and --nproc-per-node.")
 
 
-def cpu_control_group():
+def cpu_control_group(*, timeout=None):
     """Keep pickled sampler data, metrics and RNG state off CUDA when Gloo is present."""
     if get_world_size() > 1 and dist.get_backend() == "nccl" and dist.is_gloo_available():
-        return dist.new_group(backend="gloo")
+        return dist.new_group(backend="gloo", timeout=timeout)
     return None
 
 
