@@ -64,6 +64,21 @@ class MultiviewGaussianDecoder(nn.Module):
         features = self.patch_projection(patches).transpose(1, 2).unflatten(-1, (GRID, GRID))
         return F.interpolate(features, (side, side), mode="bilinear", align_corners=False).permute(0, 2, 3, 1)
 
+    def predict_samples(self, rgb, patches, side, selected):
+        views = [view for view, _ in selected]
+        features = self.patch_projection(patches[views]).transpose(1, 2).unflatten(-1, (GRID, GRID))
+        predictions = []
+        rgb_by_view = rgb.split([len(indices) for _, indices in selected])
+        for index, ((_, pixel_indices), colors) in enumerate(zip(selected, rgb_by_view, strict=True)):
+            for indices, colors_chunk in zip(pixel_indices.split(32768), colors.split(32768), strict=True):
+                row = indices.div(side, rounding_mode="floor")
+                col = indices.remainder(side)
+                grid = (torch.stack((col, row), dim=-1).float() + .5) * (2. / side) - 1.
+                sampled = F.grid_sample(features[index:index + 1], grid[None, None],
+                                        padding_mode="border", align_corners=False)
+                predictions.append(self(colors_chunk, sampled[0, :, 0].T).float())
+        return torch.cat(predictions)
+
     def forward(self, rgb, features):
         return self.attributes(torch.cat((rgb, features), dim=-1))
 
@@ -160,6 +175,19 @@ class ENUGaussianModel(nn.Module):
                 surface["local_rgb_features"] = local
         return encoded, affine, surface
 
+    def gaussian_surface(self, inputs, surface, options):
+        side = options.get("prediction_side", surface["up"].shape[-1])
+        if side == surface["up"].shape[-1]:
+            return surface
+        fields = torch.cat((surface["up"][:, None], surface["xy_offset"].movedim(-1, 1)), dim=1)
+        fields = F.interpolate(fields, (side, side), mode="bilinear", align_corners=False)
+        sampled = self.geometry.project_dense_surface(
+            inputs, surface["cameras"], fields[:, 0], fields[:, 1:].movedim(1, -1),
+            surface["correction"], return_rpc_surface=options["center"] == "rpc",
+        )
+        sampled["multiview_tokens"] = surface["multiview_tokens"]
+        return sampled
+
     def predict_field(self, inputs, surface, source_indices, options, *, similarity=None, learned=True,
                       appearance_stats=None):
         centers = surface["points"] if options["center"] == "final" else surface["rpc_points"]
@@ -168,8 +196,10 @@ class ENUGaussianModel(nn.Module):
             centers = similarity.inverse(centers)
         centers = scale_render_gradient(centers, options.get("center_grad_gain", 1.))
         side = centers.shape[1]
-        colors = F.interpolate(inputs["images"][0].float(), size=(side, side), mode="bilinear",
-                               align_corners=False).permute(0, 2, 3, 1)
+        colors = inputs["images"][0].float()
+        if colors.shape[-2:] != (side, side):
+            colors = F.interpolate(colors, size=(side, side), mode="bilinear", align_corners=False)
+        colors = colors.permute(0, 2, 3, 1)
         multiview = self.multiview_decoder is not None
         feature_gain = options.get("feature_grad_gain", 1.)
         local = None
@@ -179,12 +209,14 @@ class ENUGaussianModel(nn.Module):
                 local = F.interpolate(local, size=(side, side), mode="bilinear", align_corners=False)
             local = local.permute(0, 2, 3, 1)
         selected, steps = [], []
+        budget = options["max_gaussians"]
+        per_view, extra = divmod(budget, len(source_indices)) if budget is not None else (None, 0)
         for position, view in enumerate(source_indices):
-            quota = options["max_gaussians"] // len(source_indices) + (
-                position < options["max_gaussians"] % len(source_indices)
-            )
             with torch.no_grad():
-                indices = _sample_grid(validity[view], quota)
+                if per_view is None:
+                    indices = validity[view].flatten().nonzero().flatten()
+                else:
+                    indices = _sample_grid(validity[view], per_view + (position < extra))
                 if not len(indices):
                     continue
                 if not multiview:
@@ -202,15 +234,19 @@ class ENUGaussianModel(nn.Module):
         points = take(centers).float()
         keep = (_unique_voxels(points.detach(), options["voxel_m"])
                 if options.get("voxel_m", 0.) > 0 else slice(None))
-        points, rgb = points[keep], take(colors)[keep]
+        sampled_rgb = take(colors)
+        points, rgb = points[keep], sampled_rgb[keep]
         raw = points.new_zeros((len(points), 11))
         latent = None
         if multiview:
-            scale_ref = points.new_tensor((1., 1., .6)).expand_as(points)
+            scale_ref = (points.new_tensor((1., 1., .6)) * options.get("scale_multiplier", 1.)).expand_as(points)
             if learned:
                 patches = scale_render_gradient(surface["multiview_tokens"], feature_gain)
-                features = self.multiview_decoder.patch_grid(patches, side)
-                raw = self.multiview_decoder(rgb, take(features)[keep]).float()
+                if "prediction_side" in options:
+                    raw = self.multiview_decoder.predict_samples(sampled_rgb, patches, side, selected)[keep]
+                else:
+                    features = self.multiview_decoder.patch_grid(patches, side)
+                    raw = self.multiview_decoder(rgb, take(features)[keep]).float()
         else:
             spacing = torch.cat(steps)[keep].float()
             scale_ref = (spacing[:, None] * points.new_tensor((.6, .6, .35))).clamp(.15, 8.)
@@ -240,6 +276,15 @@ class ENUGaussianModel(nn.Module):
                                     rgb_delta_g=float(mean[1]), rgb_delta_b=float(mean[2]),
                                     gaussian_opacity_mean=float(alpha.detach().mean()),
                                     opacity_deviation=(alpha - OPACITY_PRIOR).abs().mean())
+        reference_budget = options.get("opacity_reference_budget")
+        if reference_budget is not None:
+            reference_count = min(reference_budget, len(source_indices) * options["opacity_reference_side"]**2)
+            density_factor = min(1., reference_count / len(points))
+            # Preserve optical thickness when many more splats cover the same surface.
+            alpha = -torch.expm1(density_factor * torch.log1p(-alpha.clamp(max=1. - 1e-6)))
+            if appearance_stats is not None:
+                appearance_stats.update(opacity_density_factor=density_factor,
+                                        raster_opacity_mean=float(alpha.detach().mean()))
         return {"means": points, "scales": scales, "quats": quats, "alpha": alpha, "rgb": color}, scale_ref
 
 

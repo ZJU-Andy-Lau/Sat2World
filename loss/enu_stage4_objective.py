@@ -73,7 +73,8 @@ def single_source_objective(model, inputs, surface, sample, camera, options, *, 
     source_id = sample["metadata"]["view_ids"][source]
     target_id = sample["metadata"]["render_target_view_id"]
     scores = {f"cross_view_{key}": scores[key] for key in ("psnr", "ssim", "rgb_mae", "alpha_coverage", "image_support")}
-    scores.update(cross_view_valid=1., cross_view_loss=float(loss.detach()), cross_view_pair=f"{source_id} → {target_id}")
+    scores.update(cross_view_valid=1., cross_view_loss=float(loss.detach()), cross_view_pair=f"{source_id} → {target_id}",
+                  cross_view_gaussians=len(field["alpha"]))
     artifact = None
     if preview:
         artifact = {"render": image, "target": rgb, "support": support,
@@ -131,19 +132,28 @@ def target_height_metrics(image, target, sample, support, data):
     return row
 
 
-def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=False, baseline=False, train=True):
+def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=False, baseline=False, train=True,
+                     generator=None, diagnostics=None):
     options = cfg["stage4"]
     encoded, affine, surface = model.prepare_surface(inputs, sample["geometry"]["cameras"])
     total = None
     with torch.no_grad(), torch.autocast(inputs["images"].device.type, enabled=False):
         metrics = geometry_metrics(surface, sample, record_support=not train and options.get("selection") is not None)
-    if train and model.mode != "frozen":
-        generator = torch.Generator().manual_seed(cfg["seed"] + sample["metadata"]["cursor"])
-        total, _, _, _, _, _ = stage3_objective(
-            model.geometry, inputs, labels, sample["geometry"], cfg, generator=generator,
-            encoded=encoded, update=update, affine_prediction=affine, surface=surface,
-        )
-        metrics["geometry_loss"] = float(total.detach())
+    optimize_geometry = train and model.mode != "frozen"
+    if optimize_geometry or diagnostics is not None:
+        if generator is None and train:
+            generator = torch.Generator().manual_seed(cfg["seed"] + sample["metadata"]["cursor"])
+        with torch.set_grad_enabled(torch.is_grad_enabled() and optimize_geometry):
+            geometry = stage3_objective(
+                model.geometry, inputs, labels, sample["geometry"], cfg, generator=generator,
+                export=preview and diagnostics is not None, encoded=encoded, update=update,
+                affine_prediction=affine, surface=surface,
+            )
+        if diagnostics is not None:
+            diagnostics["geometry"] = geometry
+        if optimize_geometry:
+            total = geometry[0]
+            metrics["geometry_loss"] = float(total.detach())
     try:
         observed, correction, rgb, mask, sources = render_target(sample, inputs, surface)
         up_range = cfg["data"]["fit"]["up_range_m"]
@@ -151,7 +161,8 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
                                    p95_px=options["fit_p95_px"], max_px=options["fit_max_px"])
         similarity = sample["geometry"].get("enu_similarity")
         appearance_stats = {}
-        field, scale_ref = model.predict_field(inputs, surface, sources, options, similarity=similarity,
+        gaussian_surface = model.gaussian_surface(inputs, surface, options)
+        field, scale_ref = model.predict_field(inputs, gaussian_surface, sources, options, similarity=similarity,
                                               learned=not baseline, appearance_stats=appearance_stats)
         image = render_gaussians(field, camera, options["render_side"], packed=options["packed"],
                                  with_surface=preview or not train)
@@ -161,9 +172,12 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
             )
     except UnusableRender as error:
         return total, {**metrics, "render_valid": 0., "render_failure": str(error)}, None
+    if diagnostics is not None:
+        diagnostics["render_support"] = int(support.sum())
     color_deviation = appearance_stats.pop("color_deviation")
     opacity_deviation = appearance_stats.pop("opacity_deviation")
     metrics.update(camera.fit, **render_metrics, **appearance_stats, render_valid=1., gaussians=len(field["means"]),
+                   prediction_side=gaussian_surface["up"].shape[-1], render_side=options["render_side"],
                    render_loss=float(photo.detach()), color_deviation=float(color_deviation.detach()),
                    opacity_deviation=float(opacity_deviation.detach()))
     photo = (photo + options.get("color_anchor_weight", 0.) * color_deviation
@@ -173,7 +187,7 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
     if cross_weight:
         try:
             cross_loss, cross_metrics, cross_view = single_source_objective(
-                model, inputs, surface, sample, camera, options, baseline=baseline, preview=preview,
+                model, inputs, gaussian_surface, sample, camera, options, baseline=baseline, preview=preview,
             )
             metrics.update(cross_metrics)
             photo = photo + cross_weight * cross_loss
@@ -182,13 +196,41 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
     if not train:
         metrics.update(target_height_metrics(image, sample["render_target"], sample, support, cfg["data"]))
     weight = options["render_weight"] * min(1., (update + 1) / options["render_warmup"])
+    render_term = photo if total is None else weight * photo
     if train:
-        metrics["weighted_render_loss"] = float((photo if total is None else weight * photo).detach())
-    total = photo if total is None else total + weight * photo
+        metrics["weighted_render_loss"] = float(render_term.detach())
+    total = render_term if total is None else total + render_term
     artifact = None
     if preview:
         artifact = {"field": field, "render": image, "target": target, "support": support,
-                    "camera": camera, "surface": surface}
+                    "camera": camera, "surface": gaussian_surface}
         if cross_view is not None:
             artifact["cross_view"] = cross_view
     return total, metrics, artifact
+
+
+def distributed_stage4_objective(model, inputs, labels, sample, cfg, *, generator, export, update):
+    """Adapt the stage-four objective to the existing scene-level DDP trainer."""
+    if "crop_failure" in sample:
+        loss, metrics, artifact = None, {"render_valid": 0., "render_failure": sample["crop_failure"]}, None
+        diagnostics = {}
+    else:
+        diagnostics = {}
+        loss, metrics, artifact = stage4_objective(model, inputs, labels, sample, cfg, update=update, preview=export,
+                                                   generator=generator, diagnostics=diagnostics)
+    if "geometry" in diagnostics:
+        _, components, support, stats, examples, extra = diagnostics["geometry"]
+    else:
+        components, support, stats, examples, extra = {}, {}, None, [], {}
+    if loss is None:
+        # A differentiable zero keeps every rank in the reducer when a crop is unavailable.
+        parameter = next(p for p in model.parameters() if p.requires_grad)
+        loss = parameter.flatten()[0] * 0.
+        extra["no_loss"] = True
+    if "render_support" in diagnostics:
+        support["render_rgb"] = diagnostics["render_support"]
+    for name in ("geometry_loss", "render_loss", "cross_view_loss", "weighted_render_loss"):
+        if name in metrics:
+            components[name] = loss.new_tensor(metrics[name])
+    extra.update(gaussians=metrics, render_preview=artifact)
+    return loss, components, support, stats, examples, extra

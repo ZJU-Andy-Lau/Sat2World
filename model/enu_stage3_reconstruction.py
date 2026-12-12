@@ -115,7 +115,15 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
         corrections = pixel_affine(affine_prediction[0]).detach()
         decoded = self.decode_surface(encoded[2], encoded[1], ray_inputs=inputs, return_features=return_features)
         up, offset = decoded[:2]
-        side, device = self.dense_grid, up.device
+        surface = self.project_dense_surface(inputs, cameras, up, offset, corrections,
+                                             return_rpc_surface=return_rpc_surface)
+        if return_features:
+            surface["features"] = decoded[2]
+        return surface
+
+    @staticmethod
+    def project_dense_surface(inputs, cameras, up, offset, corrections, *, return_rpc_surface):
+        side, device = up.shape[-1], up.device
         pixels = dense_pixel_grid(side, device=device, continuous=True)
         stride = SIZE // side
         image_valid = F.avg_pool2d(inputs["image_masks"][0, :, None].float(), stride, stride)[:, 0] >= 1.
@@ -125,7 +133,13 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
             cameras = [camera.to(device) for camera in cameras]
             for i, camera in enumerate(cameras):
                 u = up[i].flatten()
-                xy, ok = unproject_surface(camera, pixels, u, corrections[i])
+                # Bound temporary RPC polynomial tensors when processing full-resolution crops.
+                xy_chunks, valid_chunks = [], []
+                for rc, heights in zip(pixels.split(32768), u.split(32768), strict=True):
+                    xy, valid = unproject_surface(camera, rc, heights, corrections[i])
+                    xy_chunks.append(xy)
+                    valid_chunks.append(valid)
+                xy, ok = torch.cat(xy_chunks), torch.cat(valid_chunks)
                 world = torch.cat((xy.float() + offset[i].reshape(-1, 2), u.float()[:, None]), dim=-1)
                 keep = ok.reshape(side, side) & image_valid[i] & world.isfinite().all(-1).reshape(side, side)
                 if return_rpc_surface:
@@ -135,12 +149,10 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
                     rpc_validity.append(rpc_valid)
                 points.append(torch.where(keep[..., None], world.reshape(side, side, 3), 0.))
                 validity.append(keep)
-        surface = {"up": up, "points": torch.stack(points), "valid": torch.stack(validity),
+        surface = {"up": up, "xy_offset": offset, "points": torch.stack(points), "valid": torch.stack(validity),
                    "image_valid": image_valid, "pixels": pixels, "cameras": cameras, "correction": corrections}
         if return_rpc_surface:
             surface.update(rpc_points=torch.stack(rpc_points), rpc_valid=torch.stack(rpc_validity))
-        if return_features:
-            surface["features"] = decoded[2]
         return surface
 
     @torch.no_grad()

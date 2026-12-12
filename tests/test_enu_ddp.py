@@ -19,6 +19,7 @@ import torch.multiprocessing as mp
 from engine.checkpoint import restore_rng_state
 from engine.enu_ddp import (SceneCursors, check_single_node, grad_scaler, primary_result,
                             train_distributed, truncate_event_log)
+from loss.enu_stage4_objective import distributed_stage4_objective
 from scripts import phase1_match as trainer
 from scripts.phase1_match import append_event, save_state
 
@@ -122,7 +123,93 @@ def _worker(rank, path):
         dist.destroy_process_group()
 
 
+_EMPTY_CROPS = {1, 4, 5, 7, 8, 9, 10, 12, 13}
+
+
+class _Stage4Scenes(_Scenes):
+    def training_sample(self, epoch, slot, cursor, *, paired):
+        sample = super().training_sample(epoch, slot, cursor, paired=paired)
+        sample["metadata"]["render_target_view_id"] = 7
+        if cursor in _EMPTY_CROPS:
+            sample["crop_failure"] = "no overlapping crop"
+            sample["metadata"]["view_ids"] = []
+        return sample
+
+
+def _stage4_worker(rank, location):
+    root = Path(location)
+    dist.init_process_group("gloo", init_method=f"file://{root/'gs_rendezvous'}", rank=rank, world_size=2)
+    torch.set_num_threads(1)
+    device = torch.device("cpu")
+    cfg = {"seed": 33, "training_stage": "geometry",
+           "train": {"max_epochs": 2, "accumulate_steps": 2, "gradient_clip": 100., "checkpoint_interval": 1},
+           "stage4": {"max_consecutive_render_failures": 3}}
+    model = _Model()
+    optimizer = torch.optim.SGD([{"name": "head", "params": model.parameters()}], lr=.08)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1 / (1 + .1 * step))
+    progress, validation_steps, previews = {"step": 0, "cursor": 0}, [], []
+    log = root / "gs.jsonl"
+
+    class Monitor:
+        def preview(self, sample, examples, epoch, cursor):
+            previews.append(cursor)
+
+        def scalars(self, prefix, values, cursor):
+            if prefix == "train/update/3dgs":
+                assert "render_valid" in values
+
+        def flush(self):
+            pass
+
+    def synthetic(model, inputs, labels, sample, cfg, *, update, preview, generator, diagnostics):
+        diagnostics["render_support"] = 512
+        index = sample["metadata"]["cursor"]
+        return _loss(model, index, .25), {"render_valid": 1., "gaussians": 1048576, "psnr": 19+index,
+                                         "render_loss": .1, "cross_view_psnr": 17.}, {} if preview else None
+
+    try:
+        with patch("loss.enu_stage4_objective.stage4_objective", synthetic):
+            train_distributed(
+                model, _Stage4Scenes(), optimizer, scheduler, cfg, device, progress, 4,
+                objective=distributed_stage4_objective, to_device=lambda sample, device: ({}, []),
+                errors=lambda *args: {}, checkpoint=lambda states: None,
+                record=lambda event: append_event(log, event, console=False), precision="fp32",
+                scaler=grad_scaler("fp32"), workers=1, monitor=Monitor() if rank == 0 else None,
+                clip_gradients=lambda: float(torch.nn.utils.clip_grad_norm_(model.parameters(), 100.)),
+                render_preview=lambda *unused, **kwargs: None, validation_interval=2,
+                validation=lambda: validation_steps.append(progress["step"]),
+            )
+        assert (progress["step"], progress["cursor"]) == (3, 14)
+        if rank == 0:
+            assert validation_steps == [2, 3] and previews == [1, 12]
+            torch.save(model.state_dict(), root / "gs.pt")
+    finally:
+        dist.destroy_process_group()
+
+
 class DistributedENUTest(unittest.TestCase):
+    def test_stage_four_mixed_crops_reduce_correctly_with_tail_and_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mp.spawn(_stage4_worker, nprocs=2, args=(directory,), join=True)
+            root = Path(directory)
+            reference = _Model()
+            optimizer = torch.optim.SGD(reference.parameters(), lr=.08)
+            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1 / (1 + .1 * step))
+            for start, stop in ((0, 4), (4, 7), (7, 11), (11, 14)):
+                eligible = [i for i in range(start, stop) if i not in _EMPTY_CROPS]
+                if eligible:
+                    optimizer.zero_grad(set_to_none=True)
+                    (sum(_loss(reference, i, .25) for i in eligible) / len(eligible)).backward()
+                    optimizer.step()
+                    scheduler.step()
+            torch.testing.assert_close(torch.load(root / "gs.pt", weights_only=True), reference.state_dict())
+            records = [json.loads(line) for line in (root / "gs.jsonl").read_text().splitlines()]
+            self.assertEqual([r["cursor"] for r in records if r["event"] == "batch"], list(range(1, 15)))
+            self.assertEqual([r["cursor"] for r in records if r["event"] == "skipped"], [11])
+            self.assertEqual(sum(r.get("status") == "no_loss" for r in records), len(_EMPTY_CROPS))
+            self.assertEqual([r["gaussians"]["render_valid"] for r in records if r["event"] == "update"],
+                             [.75, 1/3, 1/3])
+
     def test_bad_config_is_reported_before_any_distributed_initialization(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
             path = Path(temp) / "enu_stages_normal_finetune_4090.yaml"

@@ -231,14 +231,25 @@ def _finite_values(values):
 def _scene_report(cursor, sample, finite, loss, report, errors, cfg, input_wait):
     components, support, stats, _, extra = report
     meta = sample["metadata"]
-    return {
+    unavailable = extra.get("no_loss", False)
+    row = {
         "event": "batch", "cursor": cursor + 1, "rank": get_rank(), "scene": meta["scene"],
-        "crop": meta["crop_index"], "views": meta["view_ids"], "status": "ok" if finite else "nonfinite_loss",
+        "crop": meta["crop_index"], "views": meta["view_ids"],
+        "status": "no_loss" if unavailable else "ok" if finite else "nonfinite_loss",
         "input_wait_seconds": input_wait,
-        "loss": _finite_values({"total": float(loss.detach()), **{k: float(v) for k, v in components.items()}}),
-        "supports": dict(support), "errors": _finite_values(errors(cfg, stats, extra)),
+        "loss": {} if unavailable else _finite_values(
+            {"total": float(loss.detach()), **{key: float(value) for key, value in components.items()}}
+        ),
+        "supports": dict(support), "errors": {} if unavailable else _finite_values(errors(cfg, stats, extra)),
         **{key: meta[key] for key in ("windows", "input_height_m", "view_pixel_shifts_px") if key in meta},
     }
+    if "gaussians" in extra:
+        render = extra["gaussians"]
+        row.update(gaussians=_finite_values(render), target_view=meta["render_target_view_id"])
+        for key in ("render_failure", "cross_view_failure", "cross_view_pair"):
+            if key in render:
+                row[key] = render[key]
+    return row
 
 
 def _average(records, field):
@@ -268,19 +279,22 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
         row["batch"] += 1
         record(row)
     loss, errors = _average(active, "loss"), _average(active, "errors")
+    gaussian_rows = [row for row in active if "gaussians" in row]
+    gaussian_metrics = {"gaussians": _average(gaussian_rows, "gaussians")} if gaussian_rows else {}
+    fields = ("loss", "errors", *gaussian_metrics)
     support = Counter()
     for item in active:
         support.update(item["supports"])
     event = {"event": "update" if valid else "skipped", "step": progress["step"], "cursor": progress["cursor"],
              "epoch": epoch, "samples": len(active), "loss": loss, "errors": errors,
-             "supports": dict(support), "learning_rates": rates, **runtime}
+             "supports": dict(support), "learning_rates": rates, **runtime, **gaussian_metrics}
     record(event)
 
     if valid:
-        for field in ("loss", "errors"):
+        for field in fields:
             sums = progress.setdefault(f"epoch_{field}", {})
             for row in active:
-                for key, value in row[field].items():
+                for key, value in row.get(field, {}).items():
                     count, total = sums.get(key, (0, 0.))
                     sums[key] = (count + 1, total + value)
 
@@ -292,22 +306,27 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
         for name, values in (("loss", loss), ("error", errors), ("support", support), ("lr", rates),
                              ("runtime", runtime)):
             monitor.scalars(f"train/update/{name}", values, progress["cursor"])
+        if gaussian_metrics:
+            monitor.scalars("train/update/3dgs", gaussian_metrics["gaussians"], progress["cursor"])
     if progress["cursor"] % crops == 0:
         epoch_report = {"event": "epoch", "epoch": epoch, "step": progress["step"], "cursor": progress["cursor"]}
-        for field in ("loss", "errors"):
+        for field in fields:
             sums = progress.pop(f"epoch_{field}", {})
             epoch_report[field] = {key: total / count for key, (count, total) in sums.items()}
             if monitor:
-                monitor.scalars(f"train/epoch/{field}", epoch_report[field], progress["cursor"])
+                name = "3dgs" if field == "gaussians" else field
+                monitor.scalars(f"train/epoch/{name}", epoch_report[field], progress["cursor"])
         record(epoch_report)
 
 
 def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progress, stop,
                       *, objective, to_device, errors, checkpoint, record, precision, scaler,
-                      workers=0, monitor=None, validation=None, control_group=None):
+                      workers=0, monitor=None, validation=None, control_group=None,
+                      clip_gradients=None, render_preview=None, validation_interval=None):
     options = cfg["train"]
     crops, epochs, world = len(sampler), options["max_epochs"], get_world_size()
-    paired = cfg.get("geometry", {}).get("cross_view_rays") and cfg["geometry"].get("paired_affine", True)
+    stage4 = cfg.get("stage4")
+    paired = stage4 is None and cfg.get("geometry", {}).get("cross_view_rays") and cfg["geometry"].get("paired_affine", True)
     positions = SceneCursors(progress["cursor"], crops, epochs, world, get_rank())
     forward = ObjectiveForward(model, objective, cfg)
     if world > 1 and is_main_process():
@@ -345,7 +364,7 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                 count = min(crops - position, world * options["accumulate_steps"])
                 rounds = math.ceil(count / world)
                 reports = []
-                invalid, local_support = False, 0
+                invalid, local_support, local_usable, local_renders = False, 0, 0, 0
                 input_wait = 0.
                 rates = {group["name"]: group["lr"] for group in optimizer.param_groups}
                 optimizer.zero_grad(set_to_none=True)
@@ -358,8 +377,14 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                     sample = next(data)
                     sample_wait = time.perf_counter() - input_start
                     input_wait += sample_wait
-                    preview = bool(monitor and active and position == 0 and micro == 0)
-                    inputs, labels = to_device(sample, device)
+                    first_preview = (position == 0 and micro == 0 if stage4 is None
+                                     else progress.get("preview_epoch") != epoch)
+                    cross_preview = (stage4 is not None and stage4.get("cross_view_render_weight", 0.) > 0
+                                     and progress.get("cross_preview_epoch") != epoch)
+                    preview = bool(monitor and active and (first_preview or cross_preview))
+                    if stage4 is not None:
+                        sample["metadata"]["cursor"] = cursor
+                    inputs, labels = ({}, []) if "crop_failure" in sample else to_device(sample, device)
                     generator = torch.Generator().manual_seed(cfg["seed"] + 25007 + cursor)
                     sync = ddp.no_sync() if world > 1 and micro < rounds - 1 else nullcontext()
                     with sync:
@@ -370,21 +395,46 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                     if active:
                         finite = bool(torch.isfinite(loss.detach()))
                         invalid |= not finite
-                        local_support += forward.report[1].get("coarse", 0)
+                        _, supports, _, examples, extra = forward.report
+                        local_usable += not extra.get("no_loss", False)
+                        local_support += supports.get("coarse", 0)
+                        if stage4 is not None:
+                            local_support += supports.get("render_rgb", 0)
+                            local_renders += bool(supports.get("render_rgb"))
                         reports.append(_scene_report(cursor, sample, finite, loss, forward.report, errors, cfg,
                                                      sample_wait))
-                        if preview and finite:
-                            _, _, _, examples, extra = forward.report
-                            monitor.preview(sample, examples, epoch + 1, cursor + 1)
-                            if "export" in extra:
-                                monitor.geometry_preview(sample, extra["export"], "train/geometry", cursor + 1)
+                        if preview and finite and (stage4 is None or extra.get("render_preview") is not None):
+                            if first_preview:
+                                monitor.preview(sample, examples, epoch + 1, cursor + 1)
+                                if "export" in extra:
+                                    monitor.geometry_preview(sample, extra["export"], "train/geometry", cursor + 1)
+                            if render_preview is not None:
+                                artifact = extra["render_preview"]
+                                show_cross = cross_preview and "cross_view" in artifact
+                                render_preview(monitor, artifact, cursor + 1, fused=first_preview, cross=show_cross)
+                                progress["preview_epoch"] = epoch
+                                if show_cross:
+                                    progress["cross_preview_epoch"] = epoch
                 scaler.unscale_(optimizer)
-                norm = float(torch.nn.utils.clip_grad_norm_(params, options["gradient_clip"]))
-                flags = torch.tensor([invalid or not math.isfinite(norm), local_support, stopping[0]],
+                if stage4 is not None:
+                    observed = torch.tensor(local_usable, device=device)
+                    if world > 1:
+                        dist.all_reduce(observed)
+                    usable = int(observed)
+                    if 0 < usable < count:
+                        # Dropped crops contribute zero. Average gradients over the remaining real samples.
+                        for parameter in params:
+                            if parameter.grad is not None:
+                                parameter.grad.mul_(count / usable)
+                norm = (clip_gradients() if clip_gradients is not None
+                        else float(torch.nn.utils.clip_grad_norm_(params, options["gradient_clip"])))
+                flags = torch.tensor([invalid or not math.isfinite(norm), local_support, stopping[0], local_renders],
                                      dtype=torch.int64, device=device)
                 if world > 1:
                     dist.all_reduce(flags, op=dist.ReduceOp.SUM)
-                bad, support, stop_requested = flags.tolist()
+                bad, support, stop_requested, renders = flags.tolist()
+                if stage4 is not None:
+                    progress["failed_renders"] = 0 if renders else progress.get("failed_renders", 0) + 1
                 valid = not bad and support > 0
                 if valid:
                     scaler.step(optimizer)
@@ -406,14 +456,23 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                                   report_end - start, monitor, record,
                                   geometry_stage=cfg.get("training_stage") == "geometry",
                                   report_sync_seconds=report_end - report_start)
+                if stage4 is not None and progress["failed_renders"] >= stage4["max_consecutive_render_failures"]:
+                    save()
+                    raise RuntimeError("too many consecutive distributed updates without a valid rendering")
                 if progress["consecutive_skips"] >= 16:
                     raise FloatingPointError("16 consecutive distributed updates had nonfinite gradients or no matching support")
                 epoch_done = progress["cursor"] % crops == 0
                 final = progress["step"] >= stop or progress["cursor"] >= positions.limit
-                if validation and epoch_done and (epoch + 1) % options.get("val_every_epochs", 1) == 0:
+                if validation_interval is None:
+                    validation_due = validation and epoch_done and (epoch + 1) % options.get("val_every_epochs", 1) == 0
+                else:
+                    validation_due = validation and not stop_requested and (
+                        final or (valid and progress["step"] % validation_interval == 0)
+                    )
+                if validation_due:
                     primary_result(validation, group=control_group)
                 due = valid and progress["step"] % options["checkpoint_interval"] == 0
-                if epoch_done or final or due or stop_requested:
+                if epoch_done or final or due or stop_requested or validation_due:
                     save()
                 if stop_requested:
                     if is_main_process():

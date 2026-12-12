@@ -37,9 +37,15 @@ def format_batch_line(event, epochs, geometry_stage, *, first_batch=None, view_c
             if "cross_reprojection_px" in errors:
                 geometry += f"R={metric(errors['cross_reprojection_px'], 'px')} "
 
+    rendering = ""
+    if "gaussians" in event:
+        stats = event["gaussians"]
+        rendering = (f"RL={metric(stats.get('render_loss'))} P={metric(stats.get('psnr'), 'dB')} "
+                     f"XP={metric(stats.get('cross_view_psnr'), 'dB')} "
+                     f"GS={metric(stats.get('gaussians'))} AC={metric(stats.get('alpha_coverage'))} ")
     update_label = f" U{update}" if update is not None else ""
     timing = f"dt={event['seconds']:.2f}s " if update is not None else ""
     return (f"E{event['epoch']:04d}/{epochs} B{batch}/{batches} V{views}{update_label} "
             f"L={metric(loss.get('total'))} M={metric(errors.get('match_error_px'), 'px')} "
-            f"{geometry}{timing}T={_duration(event['elapsed_seconds'])} ETA={_duration(event['eta_seconds'])}"
+            f"{geometry}{rendering}{timing}T={_duration(event['elapsed_seconds'])} ETA={_duration(event['eta_seconds'])}"
             + (f" [{event['status']}]" if event["status"] != "ok" else ""))

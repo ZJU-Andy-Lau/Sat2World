@@ -3,31 +3,37 @@
 import argparse
 from collections import defaultdict
 from contextlib import ExitStack
+import faulthandler
 import fcntl
 import hashlib
 from importlib.metadata import version
 import json
 import math
+import os
 from pathlib import Path
 from tempfile import mkdtemp
 import time
 
 import torch
 import yaml
+from torch.distributed.elastic.multiprocessing.errors import record as elastic_record
 
 from dataset.enu_stage4_dataset import Stage4Sampler
 from dataset.io import load_or_build_scene_index
 from dataset.phase1_dataset import UnusableCrop, discover_root
 from engine.checkpoint import restore_rng_state
-from engine.distributed import seed_everything
-from engine.enu_ddp import SceneCursors, SceneSamples, _scene_loader, _stop_signals, truncate_event_log
+from engine.distributed import get_world_size, init_distributed, is_main_process, seed_everything
+from engine.enu_ddp import (SceneCursors, SceneSamples, _scene_loader, _stop_signals, amp_context,
+                            check_single_node, cpu_control_group, grad_scaler, primary_result,
+                            resolve_precision, train_distributed, truncate_event_log)
 from engine.phase1_tensorboard import Phase1TensorBoard
 from engine.stage4_selection import select_render_checkpoint, validate_selection_options
-from loss.enu_stage4_objective import stage4_objective
+from loss.enu_stage4_objective import distributed_stage4_objective, stage4_objective
+from loss.phase1_objective import MatchStatistics
 from model.enu_stage4_gaussians import ENUGaussianModel, OPACITY_PRIOR
 from render.enu_gaussian_io import export_field
-from render.enu_gaussians import UnusableRender, fit_render_camera
-from scripts.phase1_match import (append_event, atomic_json, enu_data_config, phase_name, run_metadata,
+from render.enu_gaussians import UnusableRender, fit_render_camera, low_angle_camera, render_gaussians
+from scripts.phase1_match import (_distributed_scene_errors, append_event, atomic_json, enu_data_config, phase_name, run_metadata,
                                   save_state, stage_optimizer, stage_scheduler, to_device, validate_config)
 
 
@@ -38,17 +44,25 @@ def parse_args():
     parser.add_argument("--val-root")
     parser.add_argument("--work-dir", required=True, type=Path)
     parser.add_argument("--data-index-cache", type=Path, default=Path("work_dirs/enu_data_index"))
-    parser.add_argument("--omega-weights", type=Path)
+    parser.add_argument("--omega-weights", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "weights" / "vggt_omega_1b_512.pt")
     parser.add_argument("--init-from", type=Path)
     parser.add_argument("--geometry-reference", type=Path,
                         help="Stage-three checkpoint defining geometry acceptance when initializing from stage four")
     parser.add_argument("--auto-resume", action="store_true")
+    parser.add_argument("--distributed", action="store_true", help="Use the scene-level trainer, including on one GPU")
+    parser.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
+    parser.add_argument("--all-scenes", action="store_true", help="Train on all eligible scenes without validation")
+    parser.add_argument("--accumulate-steps", type=int, help="Microsteps per optimizer update on each rank")
+    parser.add_argument("--refresh-data-index", action="store_true")
+    parser.add_argument("--dataset-fingerprint", choices=("stat", "sha256"))
+    parser.add_argument("--preflight-only", action="store_true", help="Build the full stage-four data manifest and exit")
     parser.add_argument("--mode", choices=("frozen", "joint", "shared"))
     parser.add_argument("--protocol", choices=("heldout", "same_group"))
     parser.add_argument("--projection", choices=("pinhole", "affine", "rpc"))
     parser.add_argument("--center", choices=("final", "rpc"))
     parser.add_argument("--source-views", type=int, choices=(3, 4, 5), help="Number of views supplying Gaussians")
-    parser.add_argument("--render-side", type=int, choices=(128, 256))
+    parser.add_argument("--render-side", type=int, choices=(128, 256, 512))
     parser.add_argument("--max-gaussians", type=int)
     parser.add_argument("--crops-per-scene", type=int, default=2)
     parser.add_argument("--val-crops", type=int, default=6)
@@ -62,8 +76,10 @@ def parse_args():
     args = parser.parse_args()
     if args.workers < 0 or min(args.crops_per_scene, args.val_crops) < 1:
         parser.error("worker and crop counts are invalid")
-    if any(value is not None and value <= 0 for value in (args.epochs, args.max_updates)):
-        parser.error("epochs and maximum updates must be positive")
+    if any(value is not None and value <= 0 for value in (args.epochs, args.max_updates, args.accumulate_steps)):
+        parser.error("epochs, maximum updates and accumulation steps must be positive")
+    if args.all_scenes and (args.val_root or args.eval_only or args.camera_check):
+        parser.error("--all-scenes disables validation; omit it when evaluating or using --val-root")
     if args.max_gaussians is not None and args.max_gaussians < 5:
         parser.error("the Gaussian budget must cover at least five views")
     if args.baseline and not args.eval_only:
@@ -78,12 +94,13 @@ def load_config(path):
     base = yaml.safe_load((path.parent / options["base"]).read_text())
     validate_config(base)
     stage4 = options["stage4"]
+    budget = stage4["max_gaussians"]
     if (stage4["mode"] not in ("frozen", "joint", "shared")
             or stage4["protocol"] not in ("heldout", "same_group")
             or stage4["projection"] not in ("pinhole", "affine", "rpc")
             or stage4["center"] not in ("final", "rpc")
-            or stage4["render_side"] not in (128, 256)
-            or stage4["max_gaussians"] < 5
+            or stage4["render_side"] not in (128, 256, 512)
+            or (budget is not None and (type(budget) is not int or budget < 5))
             or min(stage4[key] for key in ("render_warmup", "checkpoint_interval", "eval_interval",
                                            "max_consecutive_render_failures")) < 1
             or not 0 < stage4["min_support"] <= 1):
@@ -92,6 +109,21 @@ def load_config(path):
     opacity_limit = stage4.get("opacity_limit")
     shape_limit = stage4.get("shape_residual_limit", 1.)
     appearance = stage4.get("appearance", "coupled")
+    for key in ("prediction_side", "inference_side"):
+        if key in stage4 and (appearance != "multiview" or stage4[key] not in (128, 256, 512)):
+            raise ValueError(f"{key} requires the multiview decoder and a side of 128, 256 or 512")
+    reference_budget = stage4.get("opacity_reference_budget")
+    reference_side = stage4.get("opacity_reference_side")
+    if ((reference_budget is None) != (reference_side is None)
+            or (reference_budget is not None and
+                (type(reference_budget) is not int or reference_budget < 5 or reference_side not in (128, 256, 512)))):
+        raise ValueError("opacity density compensation needs a reference budget and grid")
+    elevation = stage4.get("low_view_elevation_deg")
+    if elevation is not None and (not math.isfinite(elevation) or not 0 < elevation < 90):
+        raise ValueError("low_view_elevation_deg must be between 0 and 90 degrees")
+    multiplier = stage4.get("scale_multiplier", 1.)
+    if not math.isfinite(multiplier) or multiplier <= 0:
+        raise ValueError("scale_multiplier must be finite and positive")
     if (appearance not in ("coupled", "source", "fine_rgb", "multiview")
             or (limit is not None and not 0 < limit <= 1)
             or (appearance in ("source", "fine_rgb", "multiview") and limit is None)
@@ -114,8 +146,8 @@ def load_config(path):
     return cfg
 
 
-def source_index(root, cache):
-    return load_or_build_scene_index(discover_root(root), cache)
+def source_index(root, cache, *, refresh=False):
+    return load_or_build_scene_index(discover_root(root), cache, refresh=refresh)
 
 
 def _identity(samplers):
@@ -145,12 +177,13 @@ def _samplers(args, cfg):
         data["views"] = args.source_views + 1
     data["merge_val_into_train"] = False
     single_source = options.get("cross_view_render_weight", 0.) > 0
-    prototype = source_index(args.data_root, args.data_index_cache)
+    refresh = getattr(args, "refresh_data_index", False)
+    prototype = source_index(args.data_root, args.data_index_cache, refresh=refresh)
     training = Stage4Sampler(prototype, data, seed, args.crops_per_scene, options["protocol"], options["render_side"],
                              single_source=single_source)
     validation = None
     if args.val_root or args.eval_only or args.camera_check:
-        records = source_index(args.val_root, args.data_index_cache) if args.val_root else prototype
+        records = source_index(args.val_root, args.data_index_cache, refresh=refresh) if args.val_root else prototype
         validation = Stage4Sampler(records, data, seed + 1_000_003, args.val_crops,
                                    options["protocol"], options["render_side"], limit=args.val_crops,
                                    single_source=single_source)
@@ -209,7 +242,8 @@ def _mean(rows):
     return {name: value / count[name] for name, value in sums.items()}
 
 
-def _preview(writer, artifact, step, prefix):
+@torch.no_grad()
+def _preview(writer, artifact, step, prefix, *, low_view_elevation=None):
     if writer is None or artifact is None:
         return
     image, target, support = artifact["render"], artifact["target"], artifact["support"]
@@ -227,6 +261,11 @@ def _preview(writer, artifact, step, prefix):
         if bool(valid.any()):
             lo, hi = torch.quantile(values[valid], values.new_tensor([.02, .98]))
             panels[name] = torch.where(valid, ((values - lo) / (hi - lo).clamp_min(1e-6)).clamp(0, 1), 0.)[None]
+    if low_view_elevation is not None:
+        field = artifact["field"]
+        camera = low_angle_camera(field["means"], low_view_elevation)
+        preview = render_gaussians(field, camera, target.shape[-1], packed=True)
+        panels["low_view_rgb"] = preview["rgb"]
     for name, panel in panels.items():
         writer.writer.add_image(f"{prefix}/{name}", panel.detach().cpu().clamp(0, 1), step)
 
@@ -241,30 +280,45 @@ def _artifact_surface(artifact, sample):
 
 
 @torch.no_grad()
-def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False, capture_export=False):
+def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False, capture_export=False,
+             device=torch.device("cuda"), precision="bf16", cursor=None):
     model.eval()
     rows, export, shown, cross_shown = [], None, False, False
     show_cross = writer is not None and cfg["stage4"].get("cross_view_render_weight", 0.) > 0
+    low_view_elevation = cfg["stage4"].get("low_view_elevation_deg")
+    matching, geometry_rows, loss_rows = MatchStatistics(), [], []
+    tensorboard_step = step if cursor is None else cursor
     source = SceneSamples(sampler, sampler.seed, False)
     with _scene_loader(source, range(len(sampler)), args.workers) as data:
-        for cursor, sample in enumerate(data):
-            sample["metadata"]["cursor"] = cursor
+        for slot, sample in enumerate(data):
+            sample["metadata"]["cursor"] = slot
             if "crop_failure" in sample:
                 rows.append({"render_valid": 0., "scene": sample["metadata"]["scene"],
                              "render_failure": sample["crop_failure"]})
                 continue
-            inputs, labels = to_device(sample, "cuda")
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                _, metrics, artifact = stage4_objective(
+            inputs, labels = to_device(sample, device)
+            diagnostic = {} if cursor is not None else None
+            with amp_context(device, precision):
+                total, metrics, artifact = stage4_objective(
                     model, inputs, labels, sample, cfg, update=step, baseline=baseline, train=False,
-                    preview=not shown or (show_cross and not cross_shown),
+                    preview=not shown or (show_cross and not cross_shown), diagnostics=diagnostic,
                 )
+            if diagnostic and "geometry" in diagnostic:
+                geo_loss, losses, _, stats, examples, extra = diagnostic["geometry"]
+                matching.merge(stats)
+                geometry_rows.append({key: value for key, value in extra.items() if key != "export"})
+                loss_rows.append({"total": float(geo_loss if total is None else total + geo_loss),
+                                  **{key: float(value) for key, value in losses.items()},
+                                  **{key: metrics[key] for key in ("render_loss", "cross_view_loss") if key in metrics}})
+                if writer and not shown and "export" in extra:
+                    writer.geometry_preview(sample, extra["export"], "validation/geometry", tensorboard_step)
+                    writer.preview(sample, examples, 0, tensorboard_step, split="validation")
             if artifact is not None:
                 if not shown:
-                    _preview(writer, artifact, step, "validation/render")
+                    _preview(writer, artifact, tensorboard_step, "validation/render", low_view_elevation=low_view_elevation)
                     shown = True
                 if show_cross and not cross_shown and "cross_view" in artifact:
-                    _preview(writer, artifact["cross_view"], step, "validation/cross_view")
+                    _preview(writer, artifact["cross_view"], tensorboard_step, "validation/cross_view")
                     cross_shown = True
                 if capture_export and export is None:
                     export = (artifact["field"], sample["metadata"], artifact["camera"],
@@ -276,9 +330,17 @@ def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False, capture
     summary = _mean([{key: value for key, value in row.items() if key not in ("scene", "target_view")} for row in rows])
     kind = "baseline" if baseline else "evaluation"
     result = {"event": kind, "step": step, "metrics": summary, "targets": rows}
+    if cursor is not None:
+        result.update(matching=matching.report(), geometry=_mean(geometry_rows), loss=_mean(loss_rows))
     atomic_json(args.work_dir / f"{kind}_{step:06d}.json", result)
     if writer:
-        writer.scalars("validation", summary, step)
+        writer.scalars("validation", summary, tensorboard_step)
+        if cursor is not None:
+            writer.scalars("validation/loss", result["loss"], tensorboard_step)
+            writer.scalars("validation/geometry", result["geometry"], tensorboard_step)
+            writer.scalars("validation/matching/all", result["matching"], tensorboard_step)
+            writer.scalars("validation/matching/online", result["matching"], tensorboard_step)
+            writer.scalars("validation/3dgs", summary, tensorboard_step)
     print(json.dumps({"event": kind, "step": step, **summary}), flush=True)
     return result, export
 
@@ -305,11 +367,8 @@ def clip_training_gradients(geometry, gaussian, geometry_limit, gaussian_limit):
             "geometry_gradient_norm": geometric, "gaussian_gradient_norm": radiometric}
 
 
-def train(model, sampler, validation, cfg, args, state, immutable, writer, *, geometry_reference=None):
+def stage4_optimizer(model, cfg):
     options = cfg["stage4"]
-    show_cross = writer is not None and options.get("cross_view_render_weight", 0.) > 0
-    cross_shown = False
-    selection = options.get("selection")
     main_group = {"name": "gaussian", "params": list(model.gaussian_parameters()), "lr": options["gaussian_lr"]}
     groups = [main_group]
     if options["mode"] != "frozen":
@@ -318,6 +377,15 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer, *, ge
             group["lr"] *= options["geometry_lr_factor"]
     optimizer = torch.optim.AdamW(groups, weight_decay=cfg["train"]["weight_decay"])
     geometry_parameters = [parameter for group in groups[1:] for parameter in group["params"]]
+    return optimizer, geometry_parameters, main_group["params"]
+
+
+def train(model, sampler, validation, cfg, args, state, immutable, writer, *, geometry_reference=None):
+    options = cfg["stage4"]
+    show_cross = writer is not None and options.get("cross_view_render_weight", 0.) > 0
+    cross_shown = False
+    selection = options.get("selection")
+    optimizer, geometry_parameters, gaussian_parameters = stage4_optimizer(model, cfg)
     limit = len(sampler) * cfg["train"]["max_epochs"]
     stop = min(limit, args.max_updates) if args.max_updates else limit
     scheduler = stage_scheduler(optimizer, {**cfg["train"], "schedule_updates": limit})
@@ -414,7 +482,7 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer, *, ge
             valid = loss is not None and bool(torch.isfinite(loss.detach()))
             if valid:
                 loss.backward()
-                norms = clip_training_gradients(geometry_parameters, main_group["params"],
+                norms = clip_training_gradients(geometry_parameters, gaussian_parameters,
                                                 cfg["train"]["gradient_clip"], options.get("gaussian_gradient_clip"))
                 valid = math.isfinite(norms["gradient_norm"])
                 if valid:
@@ -440,7 +508,7 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer, *, ge
             append_event(log, event, console=False)
             line = " ".join(f"{name}={metrics[name]:.4g}" for name in (
                 "total_loss", "psnr", "cross_view_psnr", "ssim", "alpha_coverage", "affine_error_px",
-                "height_error_m", "point_error_m",
+                "height_error_m", "point_error_m", "gaussians",
                 "seconds", "peak_allocated_mib",
             ) if name in metrics)
             print(f"E{cursor // len(sampler) + 1:04d} B{position + 1:03d}/{len(sampler)} "
@@ -450,7 +518,8 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer, *, ge
             if writer:
                 writer.scalars("train", metrics, progress["cursor"])
                 if position == 0:
-                    _preview(writer, artifact, progress["cursor"], "train/render")
+                    _preview(writer, artifact, progress["cursor"], "train/render",
+                             low_view_elevation=options.get("low_view_elevation_deg"))
                 if show_cross and not cross_shown and artifact is not None and "cross_view" in artifact:
                     _preview(writer, artifact["cross_view"], progress["cursor"], "train/cross_view")
                     cross_shown = True
@@ -474,15 +543,7 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer, *, ge
                 return
 
 
-def main():
-    args = parse_args()
-    cfg = load_config(args.config)
-    for key in ("mode", "protocol", "projection", "center", "render_side", "max_gaussians"):
-        if getattr(args, key) is not None:
-            cfg["stage4"][key] = getattr(args, key)
-    if args.epochs:
-        cfg["train"]["max_epochs"] = args.epochs
-    cfg["stage4"].update(source_views=args.source_views, crops_per_scene=args.crops_per_scene, val_crops=args.val_crops)
+def _local_main(args, cfg):
     torch.set_num_threads(min(4, torch.get_num_threads()))
     seed_everything(cfg["seed"])
     work = args.work_dir
@@ -543,7 +604,12 @@ def main():
         atomic_json(work / "config.json", cfg)
         atomic_json(work / "environment.json", {**provenance, **immutable, "device": torch.cuda.get_device_name(),
                                                "gsplat": version("gsplat"), "cuda": torch.version.cuda})
-        print(f"stage four {cfg['stage4']['mode']} · {cfg['stage4']['protocol']} · {cfg['stage4']['projection']} · "
+        options = cfg["stage4"]
+        prediction_side = options.get("prediction_side", cfg["geometry"]["dense_grid"])
+        budget = options["max_gaussians"]
+        capacity = "all valid Gaussians" if budget is None else f"up to {budget} Gaussians"
+        print(f"stage four {options['mode']} · {options['protocol']} · {options['projection']} · "
+              f"grid {prediction_side} · render {options['render_side']} · {capacity} · "
               f"{len(sampler)} crops/epoch · checkpoint {path}", flush=True)
         writer = (stack.enter_context(Phase1TensorBoard(work, cfg["tensorboard"],
                                                        state["progress"]["cursor"] if resume else 0))
@@ -552,6 +618,295 @@ def main():
             print(f"[startup] TensorBoard log directory {writer.path.resolve()}", flush=True)
         train(model, sampler, validation, cfg, args, state if resume else None, immutable, writer,
               geometry_reference=reference)
+
+
+def _distributed_manifest(args, cfg):
+    from dataset.enu_dataset import _file_digest
+
+    train_root = discover_root(args.data_root).resolve()
+    val_root = discover_root(args.val_root).resolve() if args.val_root else None
+    if val_root is not None and val_root == train_root:
+        raise ValueError("use --all-scenes to train on the full root, or supply a distinct validation root")
+    train, validation = _samplers(args, cfg)
+    excluded = train.excluded_scenes
+    if excluded:
+        details = ", ".join(f"{item['scene']} ({item['usable_views']}/{item['required_views']})" for item in excluded)
+        print(f"[startup] Excluding {len(excluded)} scenes with too few usable views (scene ID and usable/required): "
+              f"{details}", flush=True)
+    train_scenes = [scene for scene, *_ in train.scenes]
+    val_scenes = [scene for scene, *_ in validation.scenes] if validation is not None else []
+    sources = sorted({name for scene in (*train_scenes, *val_scenes) for view in scene.views
+                      for name in (view.image_path, view.height_path, view.rpc_path)})
+    manifest = {
+        "train_root": str(train_root), "val_root": str(val_root) if val_root else None,
+        "train_scene_ids": [scene.scene_id for scene in train_scenes],
+        "val_scene_ids": [scene.scene_id for scene in val_scenes],
+        "validation_enabled": validation is not None, "validation_crops": len(validation) if validation else 0,
+        "excluded_train_scenes": excluded, "train_crops_per_epoch": len(train),
+        "seed": train.seed, "views": train.config["views"], "protocol": train.protocol,
+        "min_footprint_iou": train.config["min_footprint_iou"], "rpc_pixel_space": "crop",
+    }
+    if args.dataset_fingerprint == "sha256":
+        manifest["source_sha256"] = {name: _file_digest(Path(name)) for name in sources}
+    else:
+        manifest["source_stat"] = {name: [stat.st_size, stat.st_mtime_ns]
+                                   for name, stat in ((name, Path(name).stat()) for name in sources)}
+    return train, validation, manifest
+
+
+def _distributed_errors(cfg, stats, extra):
+    return _distributed_scene_errors(cfg, stats, extra) if stats is not None else {}
+
+
+def _distributed_main(args, cfg, stack):
+    from dataset.enu_dataset import _file_digest
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    check_single_node(world_size)
+    if world_size > 1 and int(os.environ.get("RANK", "0")) == 0:
+        print(f"[startup] Initializing {world_size} NCCL ranks for {args.config}", flush=True)
+    runtime = init_distributed()
+    device = runtime["device"]
+    control = cpu_control_group()
+
+    def primary(function):
+        return primary_result(function, group=control)
+
+    if world_size > 1 and is_main_process():
+        print(f"[startup] Distributed groups initialized (object traffic: {'gloo' if control else 'nccl'})", flush=True)
+    torch.set_num_threads(min(4, torch.get_num_threads()))
+    seed_everything(cfg["seed"])
+    options, work = cfg["stage4"], args.work_dir
+    cfg["train"]["accumulate_steps"] = args.accumulate_steps or 1
+    cfg["train"]["checkpoint_interval"] = options["checkpoint_interval"]
+    options["all_scenes"] = args.all_scenes
+    if not args.val_root and not args.eval_only and not args.camera_check:
+        options.pop("selection", None)
+
+    def prepare_work():
+        work.mkdir(parents=True, exist_ok=True)
+        lock = stack.enter_context((work / ".training.lock").open("a"))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        last = work / "last.pt"
+        if args.auto_resume and last.is_file():
+            return str(last)
+        if last.exists() and not (args.preflight_only or args.eval_only or args.camera_check):
+            raise FileExistsError(f"{work} already contains last.pt; use --auto-resume or a new directory")
+        return None
+
+    resume_path = primary(prepare_work)
+    if is_main_process():
+        print(f"[startup] Indexing training data at {args.data_root}", flush=True)
+    sampler, validation, manifest = primary(lambda: _distributed_manifest(args, cfg))
+
+    def persist_data():
+        prefix = "evaluation_" if args.eval_only else "preflight_" if args.preflight_only and resume_path else ""
+        atomic_json(work / f"{prefix}config.json", cfg)
+        atomic_json(work / f"{prefix}data_manifest.json", manifest)
+        print(f"[startup] Indexed {len(manifest['train_scene_ids'])} training scenes, "
+              f"{len(sampler)} crops per epoch and {manifest['validation_crops']} validation crops", flush=True)
+
+    if args.preflight_only:
+        primary(persist_data)
+        return
+    if args.camera_check:
+        primary(lambda: _camera_check(validation, cfg, work))
+        return
+    if device.type != "cuda":
+        raise RuntimeError("stage-four distributed training needs one CUDA GPU per rank for gsplat")
+    precision = resolve_precision(device, args.precision)
+    execution = {"version": 1, "world_size": get_world_size(), "precision": precision}
+    weights = args.omega_weights.resolve(strict=True)
+    if is_main_process():
+        print(f"[startup] Verifying frozen Omega weights at {weights}", flush=True)
+    provenance = primary(lambda: run_metadata(weights))
+    immutable = {"weight_sha256": provenance["weights_sha256"], "omega_commit": provenance["omega_commit"],
+                 "data_manifest_sha256": hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()}
+    resume = resume_path is not None
+    path = Path(resume_path) if resume else args.init_from
+    if path is None:
+        raise ValueError("provide --init-from or an existing --auto-resume run")
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    reference = None
+    selection = options.get("selection") if not args.eval_only else None
+    if selection is not None:
+        if args.geometry_reference:
+            reference_path = args.geometry_reference.resolve(strict=True)
+            immutable["geometry_reference_sha256"] = primary(lambda: _file_digest(reference_path))
+            if not resume:
+                def load_reference():
+                    nonlocal reference
+                    reference_state = torch.load(reference_path, map_location="cpu", weights_only=False)
+                    if reference_state["phase"] != "enu_stage3_ray_relative_v2":
+                        raise ValueError("--geometry-reference requires a stage-three checkpoint")
+                    _validate_source(reference_state, cfg, immutable, False)
+                    reference = reference_state["model"]
+
+                primary(load_reference)
+        elif resume:
+            immutable["geometry_reference_sha256"] = state["immutable"]["geometry_reference_sha256"]
+        elif state["phase"] == "enu_stage3_ray_relative_v2":
+            immutable["geometry_reference_sha256"] = primary(lambda: _file_digest(path.resolve(strict=True)))
+        else:
+            raise ValueError("initializing from stage four with validation selection requires --geometry-reference")
+    _validate_source(state, cfg, immutable, resume)
+    if resume and state.get("distributed", {}).get("execution") != execution:
+        raise ValueError("exact resume needs the original trainer, world size and precision; use --init-from to migrate")
+    if is_main_process():
+        print(f"[startup] Loading stage four with {precision} autocast from {path}", flush=True)
+    model = ENUGaussianModel(weights, cfg)
+    model.initialize(state)
+    model.to(device)
+    if args.eval_only:
+        def evaluate_only():
+            result, artifact = evaluate(model, validation, cfg, args, None, state["progress"]["step"],
+                                        baseline=args.baseline, capture_export=args.export, device=device,
+                                        precision=precision, cursor=state["progress"]["cursor"])
+            write_export(cfg, work, artifact)
+
+        primary(evaluate_only)
+        return
+
+    primary(persist_data)
+    primary(lambda: atomic_json(work / "environment.json", {**provenance, **immutable, "distributed": execution,
+                         "device": torch.cuda.get_device_name(device), "gsplat": version("gsplat"), "cuda": torch.version.cuda}))
+    optimizer, geo_parameters, gaussian_parameters = stage4_optimizer(model, cfg)
+    train_cfg = cfg["train"]
+    planned = train_cfg["max_epochs"] * math.ceil(len(sampler) / (get_world_size() * train_cfg["accumulate_steps"]))
+    stop = min(planned, args.max_updates) if args.max_updates else planned
+    scheduler = stage_scheduler(optimizer, {**train_cfg, "schedule_updates": planned,
+                                            "warmup_updates": min(planned, train_cfg["warmup_updates"])})
+    scaler = grad_scaler(precision)
+    progress = {"step": 0, "cursor": 0}
+    events = work / "events.jsonl"
+
+    def record(event):
+        append_event(events, event, console=event["event"] not in {"batch", "update", "skipped", "epoch"})
+
+    if resume:
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        scaler.load_state_dict(state["distributed"]["scaler"])
+        progress = state["progress"]
+        restore_rng_state(state["distributed"]["rng_by_rank"][runtime["rank"]], device)
+
+        def resume_log():
+            truncate_event_log(events, progress["cursor"], progress["step"],
+                               byte_offset=state["distributed"]["event_log_offset"])
+            record({"event": "resume", "step": progress["step"], "cursor": progress["cursor"], "path": str(path)})
+
+        primary(resume_log)
+    else:
+        primary(lambda: record({"event": "initialize_stage4", "path": str(path),
+                                "source_update": state["progress"]["step"]}))
+
+    writer = None
+
+    def open_tensorboard():
+        nonlocal writer
+        if options["tensorboard"] and cfg["tensorboard"].get("enabled"):
+            writer = stack.enter_context(Phase1TensorBoard(work, cfg["tensorboard"], progress["cursor"]))
+            record({"event": "tensorboard", "log_dir": str(writer.path)})
+
+    primary(open_tensorboard)
+
+    def baseline():
+        weights = None
+        if reference is not None:
+            weights = {key: value.cpu().clone() for key, value in model.trainable_state()["geometry"].items()}
+            model.load_inherited_geometry(reference)
+        try:
+            result, _ = evaluate(model, validation, cfg, args, writer, 0, baseline=True, device=device,
+                                 precision=precision, cursor=0)
+        finally:
+            if weights is not None:
+                model.load_inherited_geometry(weights)
+        if selection is not None:
+            select_render_checkpoint(result, result, selection)
+            progress["validation_reference"] = result
+
+    if not resume and validation is not None:
+        primary(baseline)
+
+    best_pending = False
+
+    def checkpoint(states):
+        nonlocal best_pending
+        with events.open("rb") as stream:
+            os.fsync(stream.fileno())
+            offset = os.fstat(stream.fileno()).st_size
+        distributed_state = {"execution": execution, "rng_by_rank": states, "scaler": scaler.state_dict(),
+                             "event_log_offset": offset}
+        save_state(work / "last.pt", model, optimizer, scheduler, cfg, immutable, progress,
+                   distributed_state=distributed_state)
+        if best_pending:
+            save_state(work / "best.pt", model, optimizer, scheduler, cfg, immutable, progress,
+                       distributed_state=distributed_state)
+            best_pending = False
+
+    def validation_pass():
+        nonlocal best_pending
+        step = progress["step"]
+        result, artifact = evaluate(model, validation, cfg, args, writer, step, capture_export=args.export,
+                                    device=device, precision=precision, cursor=progress["cursor"])
+        if selection is None:
+            write_export(cfg, work, artifact)
+            return
+        decision = select_render_checkpoint(progress["validation_reference"], result, selection)
+        score = [decision["metrics"]["psnr"], decision["metrics"]["ssim"]] if decision["accepted"] else None
+        best = progress.get("best_selection")
+        best_pending = score is not None and (best is None or score > best["score"])
+        if best_pending:
+            progress["best_selection"] = {"step": step, "score": score, "metrics": decision["metrics"]}
+            directory = write_export(cfg, work, artifact, selected_step=step)
+            if directory is not None:
+                progress["best_selection"]["export"] = directory
+        record({"event": "selection", "step": step, "cursor": progress["cursor"], **decision, "promoted": best_pending})
+        if writer:
+            writer.scalars("validation/selection", {"accepted": int(decision["accepted"]),
+                                                    "promoted": int(best_pending)}, progress["cursor"])
+
+    def preview(monitor, artifact, cursor, *, fused, cross):
+        if fused:
+            _preview(monitor, artifact, cursor, "train/render",
+                     low_view_elevation=options.get("low_view_elevation_deg"))
+        if cross:
+            _preview(monitor, artifact["cross_view"], cursor, "train/cross_view")
+
+    def clip():
+        return clip_training_gradients(geo_parameters, gaussian_parameters, train_cfg["gradient_clip"],
+                                       options.get("gaussian_gradient_clip"))["gradient_norm"]
+
+    train_distributed(model, sampler, optimizer, scheduler, cfg, device, progress, stop,
+                      objective=distributed_stage4_objective, to_device=to_device, errors=_distributed_errors,
+                      checkpoint=checkpoint, record=record, precision=precision, scaler=scaler, workers=args.workers,
+                      monitor=writer, validation=validation_pass if validation is not None else None,
+                      control_group=control, clip_gradients=clip, render_preview=preview,
+                      validation_interval=options["eval_interval"])
+
+
+@elastic_record
+def main():
+    faulthandler.enable()
+    args = parse_args()
+    cfg = load_config(args.config)
+    for key in ("mode", "protocol", "projection", "center", "render_side", "max_gaussians"):
+        if getattr(args, key) is not None:
+            cfg["stage4"][key] = getattr(args, key)
+    if args.epochs:
+        cfg["train"]["max_epochs"] = args.epochs
+    cfg["stage4"].update(source_views=args.source_views, crops_per_scene=args.crops_per_scene, val_crops=args.val_crops)
+    distributed = (args.distributed or int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.precision != "auto"
+                   or args.all_scenes or args.accumulate_steps or args.preflight_only or args.dataset_fingerprint)
+    try:
+        if distributed:
+            with ExitStack() as stack:
+                _distributed_main(args, cfg, stack)
+        else:
+            _local_main(args, cfg)
+    finally:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,53 @@
+# 阶段四 3DGS 单机多卡训练
+
+使用 `feature/stage4-3dgs-ddp`。阶段四的 256 网格与 512 全像素配置都可接入现有在线 ENU DDP 训练循环。完整训练默认采用 512 预测网格和 512 渲染，包含留出视图融合渲染、单源跨视监督以及阶段三匹配、仿射和三维监督。
+
+## 实现方案
+
+1. **全量数据与分片。** rank 0 构造并缓存场景索引，通过 CPU/Gloo 控制组向各 rank 广播采样器和数据清单。每轮所有合格训练场景各占 `--crops-per-scene` 个裁块。默认留出 RPC 协议使用三至四张源图和一张监督图，因此一个场景至少需要四张能裁块的影像。索引过滤原因写入 `data_manifest.json`。场景排列、首视图、扰动和裁块由原 `SceneSamples`、`SceneCursors` 与在线 ENU 采样器生成。留出 RGB 只在监督路径读取。采用 `--all-scenes` 时整份训练根参加训练，仍有每个组合内部的留出渲染监督。独立验证集通过另一目录提供。
+2. **前后向与失败处理。** 每卡每微步处理一个场景。阶段三及 3DGS 的损失都在同一个 DDP forward 内计算，NCCL 负责梯度归约。每次更新最多使用卡数乘 `--accumulate-steps` 个场景。尾批空位和不可用裁块用零权重参与同步，梯度按有损失的真实场景数求平均。融合渲染失败但有几何监督时，保留该场景的几何更新。任一 rank 的非有限损失或梯度使所有 rank 一起跳过更新。几何与高斯头保留原有独立裁剪。A100 的 `--precision auto` 选择 BF16，V100 选择 FP16 并启用 GradScaler。RPC/gsplat 数值路径继续使用既有全精度计算。
+3. **日志。** 沿用原 `E B V U L M A I H XY 3D R dt T ETA` 单行格式，在耗时前增加 `RL` 融合渲染损失、`P` 融合 PSNR、`XP` 单源跨视 PSNR、`GS` 高斯数量和 `AC` alpha 覆盖率。每行汇总一个全局更新。坏裁块及渲染失败原因可在 `events.jsonl` 的场景记录中查看。TensorBoard 保留 `train/update/{loss,error,support,lr,runtime}`、原轮级几何/匹配曲线与可视化，增加 `train/update/3dgs`、`train/epoch/3dgs` 和独立验证的 `validation/3dgs`。只有 rank 0 写事件。训练和验证继续使用 `*/render` 与 `*/cross_view` 图像标签，512 全点配置包含 `*/render/low_view_rgb` 约 45° 的预览。
+4. **提交和恢复。** rank 0 持有运行目录锁。每次提交记录模型、优化器、调度器、GradScaler、每 rank RNG、全局样本游标、轮级累加器与 JSONL 的提交字节位置。保存由原子替换完成，在初始、配置间隔、轮末、验证、达到停止点或收到可处理信号时执行。重启时回滚未提交日志并恢复 TensorBoard 游标。精确恢复要求卡数、精度、数据清单及有效配置一致。阶段三 checkpoint、旧单卡阶段四 checkpoint 以及换卡数的 checkpoint 均通过 `--init-from` 在新目录初始化，重建优化器和调度器。
+
+## 服务器准备
+
+沿用已有几何分布式环境，增加与该环境 PyTorch、CUDA 匹配的 gsplat 和 OpenCV。本机验证组合为 PyTorch 2.5.1+cu118、gsplat 1.5.3 和 opencv-python 4.10.0.84。使用 JIT 构建 gsplat 时，服务器需有匹配的 CUDA 工具链。先确认所有 GPU 对 Python 可见。首次可为本机 GPU 架构预建 CUDA 扩展，避免多个 rank 同时等待首次编译。权重与全量数据单独复制到服务器，保持实际目录与命令一致。
+
+## 启动全量训练
+
+下面沿用几何分布式的单机四卡与自动重启方式。示例用当前 256 阶段四最优检查点初始化，也可指向经过验收的 512 阶段四权重。全量根下每轮使用两次裁块，未指定独立验证根。
+
+```bash
+cd /data/Sat2World
+export OMP_NUM_THREADS=2 MAX_JOBS=2
+
+DATA_ROOT=./data/JAX_train
+INIT_CHECKPOINT=./weights/stage4_4090_256_512_96k_5000ep/best.pt
+RUN_DIR=./work_dirs/stage4_jax_512_full_ddp
+
+python -m torch.distributed.run \
+  --standalone --nproc-per-node=4 --max-restarts=3 \
+  -m scripts.stage4_3dgs \
+  --distributed --precision auto --auto-resume \
+  --config default_configs/enu_stage4_3dgs_512_full_4090.yaml \
+  --data-root "$DATA_ROOT" --all-scenes --crops-per-scene 2 \
+  --omega-weights ./weights/vggt_omega_1b_512.pt \
+  --init-from "$INIT_CHECKPOINT" \
+  --workers 1 --accumulate-steps 1 --epochs 100 \
+  --work-dir "$RUN_DIR"
+```
+
+首次可加 `--preflight-only`，检查场景资格、源文件指纹和每轮裁块预算。再用正式命令附加 `--max-updates 2` 验证 NCCL、真实反传及保存。去掉它后用同一条命令继续训练，学习率计划一直按完整 epoch 数建立。若需要独立验证，去掉 `--all-scenes`，使用与训练根不同的 `--val-root`。从阶段四初始化并使用几何保护选模时，同时添加 `--geometry-reference ./weights/stage3_enu_ray_relative_normal_finetune_100ep/last.pt`；可加 `--export` 保存通过筛选的点云导出。
+
+```bash
+tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
+```
+
+可从本机使用 SSH 将服务器 6010 端口转发到本地，然后访问 `http://127.0.0.1:6010`。
+
+## 本地验收范围
+
+- 两进程 CPU/Gloo 对阶段四 DDP 更新做数值验证，包括梯度累积、尾批补位、部分裁块失效和全组空裁块。与串行使用同样有效场景的更新结果逐项比较通过。原阶段三的信号中断、模型和优化器精确恢复测试也继续通过。
+- 本机 4090 用 torchrun 和 FP16 完成全场景 512 全点训练，从 U1 恢复至 U4。六个场景游标连续，更新场景数为 2、1、2、1。核对了 GradScaler、RNG、提交日志字节位置、原有匹配/几何标签以及 512 的融合、单源和低视角图。
+- 同一张 4090 上用 BF16 和独立验证根完成两步更新，检查了原有验证匹配、几何和损失字段、3DGS 指标以及全部预览。全量预检另外验证了三场景、51 张影像的数据根。57 项 ENU 回归测试通过。
+- 本机仅有一张 GPU。四卡 NCCL、目标服务器数据预检、实际显存与吞吐留待目标服务器的 `--max-updates 2` 验收。

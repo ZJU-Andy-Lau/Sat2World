@@ -1,3 +1,4 @@
+import math
 import tempfile
 import unittest
 from copy import deepcopy
@@ -13,8 +14,9 @@ from geometry.phase1_geometry import GRID, SIZE
 from loss.enu_stage4_objective import photo_objective, single_source_objective
 from model.enu_stage4_gaussians import (ENUGaussianModel, LocalGaussianDecoder, MultiviewGaussianDecoder,
                                        gaussian_opacity, gaussian_rgb, scale_render_gradient)
+from model.enu_stage3_reconstruction import ENUStage3Reconstructor
 from render.enu_gaussian_io import export_field, load_render_export
-from render.enu_gaussians import UnusableRender, fit_render_camera, given_pinhole, render_gaussians
+from render.enu_gaussians import UnusableRender, fit_render_camera, given_pinhole, low_angle_camera, render_gaussians
 from scripts.stage4_3dgs import clip_training_gradients
 from test_enu_pipeline import linear_rpc
 
@@ -95,7 +97,7 @@ class Stage4Test(unittest.TestCase):
                   "metadata": {"cursor": 1, "view_ids": [10, 11, 12], "render_target_view_id": 30},
                   "geometry": {}}
         scale = torch.ones(1, 3)
-        model = SimpleNamespace(predict_field=Mock(return_value=({"scales": scale}, scale)))
+        model = SimpleNamespace(predict_field=Mock(return_value=({"scales": scale, "alpha": torch.ones(1)}, scale)))
         options = dict(render_side=8, packed=False, min_support=.25, alpha_floor=.9, ssim_weight=0.,
                        coverage_weight=.3, scale_weight=.005)
         with patch("loss.enu_stage4_objective.render_gaussians",
@@ -201,6 +203,76 @@ class Stage4Test(unittest.TestCase):
         self.assertIsNone(features.grad)
         for layer in (model.local_decoder.embedding[0], model.local_decoder.color, model.local_decoder.shape[-1]):
             self.assertGreater(float(layer.weight.grad.norm()), 0.)
+
+    def test_dense_gaussian_centers_use_the_resampled_height_and_original_rpc(self):
+        model = ENUGaussianModel.__new__(ENUGaussianModel)
+        torch.nn.Module.__init__(model)
+        model.geometry = SimpleNamespace(project_dense_surface=ENUStage3Reconstructor.project_dense_surface)
+        correction = torch.eye(3, dtype=torch.float64).unsqueeze(0)
+        correction[0, 0, 2] = 3.
+        camera = CropCamera(linear_rpc(.3, -.2), torch.eye(3, dtype=torch.float64))
+        up = torch.arange(4., requires_grad=True).reshape(1, 2, 2)
+        offset = torch.ones(1, 2, 2, 2, requires_grad=True)
+        mask = torch.ones((1, 1, SIZE, SIZE), dtype=torch.bool)
+        mask[..., :SIZE // 4, :SIZE // 4] = False
+        coarse = {"up": up, "xy_offset": offset, "cameras": [camera], "correction": correction,
+                  "multiview_tokens": torch.empty(0)}
+        fine = model.gaussian_surface({"image_masks": mask}, coarse, {"center": "rpc", "prediction_side": 4})
+        torch.testing.assert_close(fine["up"], torch.nn.functional.interpolate(
+            up[:, None], size=(4, 4), mode="bilinear", align_corners=False)[:, 0])
+        self.assertFalse(bool(fine["valid"][0, 0, 0]))
+        valid = fine["rpc_valid"][0]
+        rpc_points = fine["rpc_points"][0][valid]
+        rc, good = camera.project(rpc_points, correction[0])
+        self.assertTrue(bool(good.all()))
+        torch.testing.assert_close(rc, fine["pixels"][valid.flatten()], atol=2e-5, rtol=0.)
+        torch.testing.assert_close(fine["points"][0][valid][:, :2], rpc_points[:, :2] + 1.)
+        height_grad, offset_grad = torch.autograd.grad(fine["points"][0][valid].sum(), (up, offset))
+        self.assertTrue(bool(height_grad.abs().sum() > 0 and offset_grad.abs().sum() > 0))
+
+    def test_uncapped_field_keeps_valid_pixels_and_compensates_density(self):
+        model = ENUGaussianModel.__new__(ENUGaussianModel)
+        torch.nn.Module.__init__(model)
+        model.gaussian = model.appearance = model.local_decoder = None
+        model.multiview_decoder = MultiviewGaussianDecoder()
+        points = torch.arange(24.).reshape(2, 2, 2, 3)
+        valid = torch.tensor([[[True, False], [True, True]], [[True, True], [False, True]]])
+        rgb = torch.linspace(.1, .8, 8).reshape(2, 2, 2, 1).expand_as(points)
+        options = dict(center="final", max_gaussians=None, opacity_reference_budget=3, opacity_reference_side=2)
+        field, _ = model.predict_field({"images": rgb.permute(0, 3, 1, 2)[None]},
+                                       {"points": points, "valid": valid}, [0, 1], options, learned=False)
+        torch.testing.assert_close(field["means"], points[valid])
+        torch.testing.assert_close(field["rgb"], rgb[valid])
+        torch.testing.assert_close(field["alpha"], torch.full((6,), 1 - math.sqrt(.6)))
+
+    def test_low_angle_camera_looks_down_at_45_degrees_and_frames_the_scene(self):
+        points = torch.cartesian_prod(torch.linspace(-100., 100., 15),
+                                      torch.linspace(-200., 200., 17), torch.tensor([10., 22.]))
+        camera = low_angle_camera(points, 45.)
+        self.assertAlmostEqual(float(camera.w2c[2, 2]), -math.sqrt(.5), places=6)
+        projected = points.double() @ camera.w2c[:3, :3].T + camera.w2c[:3, 3]
+        pixels = projected @ camera.K.T
+        rc = pixels[:, :2] / pixels[:, 2:]
+        self.assertTrue(bool((projected[:, 2] > 0).all() and ((rc > 0) & (rc < SIZE)).all()))
+        center = points.mean(dim=0).double() @ camera.w2c[:3, :3].T + camera.w2c[:3, 3]
+        torch.testing.assert_close(center[:2], torch.zeros(2, dtype=torch.float64), atol=1e-5, rtol=0.)
+
+    def test_selected_multiview_features_match_dense_interpolation(self):
+        torch.manual_seed(25)
+        decoder = MultiviewGaussianDecoder()
+        with torch.no_grad():
+            decoder.attributes[-1].weight.normal_()
+        patches = torch.randn((3, GRID**2, 2048), requires_grad=True)
+        side = 64
+        selected = [(2, torch.tensor([0, 12, 1200, 4095])), (0, torch.tensor([59, 2049]))]
+        rgb = torch.rand(6, 3)
+        dense = decoder.patch_grid(patches, side)
+        reference = decoder(rgb, torch.cat([dense[view].flatten(0, 1)[idx] for view, idx in selected]))
+        sparse = decoder.predict_samples(rgb, patches, side, selected)
+        torch.testing.assert_close(sparse, reference, atol=2e-5, rtol=2e-5)
+        sparse.square().sum().backward()
+        self.assertGreater(float(patches.grad[2].abs().sum()), 0.)
+        self.assertEqual(float(patches.grad[1].abs().sum()), 0.)
 
     def test_camera_controls_and_masked_photometric_loss(self):
         camera = CropCamera(linear_rpc(.2, -.1), torch.eye(3, dtype=torch.float64))

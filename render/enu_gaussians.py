@@ -1,6 +1,7 @@
 """Differentiable splatting in physical ENU for crop-local RPC cameras."""
 
 from dataclasses import dataclass
+import math
 
 import cv2
 import numpy as np
@@ -123,6 +124,32 @@ def given_pinhole(intrinsics, world_to_camera):
         raise ValueError("invalid target pinhole intrinsics or rigid ENU camera pose")
     return RenderCamera("pinhole", None, torch.eye(3), {"provided": True}, torch.empty(0),
                         torch.empty(0), 0., K, w2c)
+
+
+@torch.no_grad()
+def low_angle_camera(points, elevation_deg, *, azimuth_deg=135., fov_deg=50.):
+    """Look toward the bulk of an ENU field from a downward angle above the horizontal."""
+    bounds = torch.quantile(points.float(), points.new_tensor([.02, .98], dtype=torch.float32), dim=0)
+    bounds = bounds.to(device="cpu", dtype=torch.float64)
+    center, extent = (bounds[0] + bounds[1]) * .5, (bounds[1] - bounds[0]) * .5
+    elevation, azimuth = math.radians(elevation_deg), math.radians(azimuth_deg)
+    outward = center.new_tensor([math.cos(elevation) * math.sin(azimuth),
+                                 math.cos(elevation) * math.cos(azimuth), math.sin(elevation)])
+    forward = -outward
+    right = torch.linalg.cross(forward, center.new_tensor([0., 0., 1.]))
+    right = right / right.norm()
+    rotation = torch.stack((right, torch.linalg.cross(forward, right), forward))
+    signs = center.new_tensor([-1., 1.])
+    corners = torch.cartesian_prod(signs, signs, signs) * extent
+    camera_corners = corners @ rotation.T
+    tangent = math.tan(math.radians(fov_deg) * .5)
+    distance = (camera_corners[:, :2].abs().amax(dim=1) / (.9 * tangent) - camera_corners[:, 2]).max() + 1.
+    eye = center + distance * outward
+    w2c = torch.eye(4, device=center.device, dtype=center.dtype)
+    w2c[:3, :3], w2c[:3, 3] = rotation, -(rotation @ eye)
+    f, c = SIZE / (2 * tangent), (SIZE - 1) * .5
+    intrinsics = center.new_tensor([[f, 0., c], [0., f, c], [0., 0., 1.]])
+    return given_pinhole(intrinsics, w2c)
 
 
 def _project_field(field, camera, side):

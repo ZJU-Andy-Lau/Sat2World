@@ -87,7 +87,11 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--omega-weights", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--all-gaussians", action="store_true",
+                        help="Export every valid source-grid point instead of applying the checkpoint budget")
     args = parser.parse_args()
+    if args.render_export and args.all_gaussians:
+        parser.error("--all-gaussians requires --scene-spec")
     args.output.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(min(4, torch.get_num_threads()))
     if args.render_export:
@@ -111,10 +115,20 @@ def main():
     model = ENUGaussianModel(args.omega_weights, cfg)
     model.initialize(state)
     model.cuda().eval()
-    options = cfg["stage4"]
+    options = dict(cfg["stage4"])
+    if "inference_side" in options:
+        options["prediction_side"] = options["render_side"] = options["inference_side"]
+    prediction_side = options.get("prediction_side", cfg["geometry"]["dense_grid"])
+    if args.all_gaussians:
+        options.update(max_gaussians=None, voxel_m=0.)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         _, _, surface = model.prepare_surface(inputs, cameras)
+        surface = model.gaussian_surface(inputs, surface, options)
         field, _ = model.predict_field(inputs, surface, list(range(len(cameras))), options)
+    valid_key = "valid" if options["center"] == "final" else "rpc_valid"
+    metadata.update(prediction_side=prediction_side, render_side=options["render_side"],
+                    max_gaussians=options["max_gaussians"],
+                    valid_candidates=int(surface[valid_key].sum()), gaussian_count=len(field["means"]))
     render_cam = None
     if target is not None:
         identity = torch.eye(3, dtype=torch.float64)

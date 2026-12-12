@@ -26,7 +26,8 @@ class Stage4Sampler(EpochENUSampler):
             return super().training_sample(epoch, slot, cursor, paired=paired)
         except UnusableCrop as error:
             return {"crop_failure": str(error), "metadata": {"scene": self.scenes[slot % len(self.scenes)][0].scene_id,
-                                                              "view_ids": [], "render_target_view_id": None}}
+                                                              "view_ids": [], "crop_index": slot,
+                                                              "render_target_view_id": None}}
 
     def _assemble_crop(self, scene, frame, views, windows, cameras, reports, slot, rng):
         index = int(rng.integers(1, len(views)))
