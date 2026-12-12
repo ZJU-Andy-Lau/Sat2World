@@ -11,7 +11,7 @@
 
 ## 服务器准备
 
-沿用已有几何分布式环境，增加与该环境 PyTorch、CUDA 匹配的 gsplat 和 OpenCV。本机验证组合为 PyTorch 2.5.1+cu118、gsplat 1.5.3 和 opencv-python 4.10.0.84。使用 JIT 构建 gsplat 时，服务器需有匹配的 CUDA 工具链。先确认所有 GPU 对 Python 可见。首次可为本机 GPU 架构预建 CUDA 扩展，避免多个 rank 同时等待首次编译。权重与全量数据单独复制到服务器，保持实际目录与命令一致。
+沿用已有几何分布式环境，增加与该环境 PyTorch、CUDA 匹配的 gsplat 和 OpenCV。本机验证组合为 PyTorch 2.5.1+cu118、gsplat 1.5.3 和 opencv-python 4.10.0.84。使用 JIT 构建 gsplat 时，服务器需有匹配的 CUDA 工具链。先确认所有 GPU 对 Python 可见。训练启动时先由 rank 0 加载 gsplat CUDA 扩展。后续 rank 通过缓存根目录的进程锁加载，避免 gsplat JIT 并发修改同一个构建目录。权重与全量数据单独复制到服务器，保持实际目录与命令一致。
 
 ## 启动全量训练
 
@@ -44,6 +44,18 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 ```
 
 可从本机使用 SSH 将服务器 6010 端口转发到本地，然后访问 `http://127.0.0.1:6010`。
+
+## gsplat 首次构建失败
+
+若日志同时出现 `getcwd`、无法创建 CUDA 对象文件和 gsplat 构建目录的 `lock` 或 `.so` 丢失，先更新此分支，然后在服务器上选择一个新的本机扩展缓存目录。V100 用 `7.0`，A100 用 `8.0`，按实际设备选择。使用同一个缓存目录重跑可以复用编译结果。
+
+```bash
+export TORCH_CUDA_ARCH_LIST=7.0
+export TORCH_EXTENSIONS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sat2world-gsplat.XXXXXXXX")"
+export MAX_JOBS=2
+```
+
+执行原训练命令并保留原 `--work-dir` 和 `--auto-resume`。启动日志会先显示 `Preparing gsplat CUDA extension on rank 0`，随后显示 `gsplat CUDA extension ready`。首次 JIT 仍需要可用的 CUDA 工具链。若单次编译仍失败，用 Ninja 输出中第一条具体的编译器错误排查。
 
 ## 本地验收范围
 

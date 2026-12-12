@@ -32,7 +32,8 @@ from loss.enu_stage4_objective import distributed_stage4_objective, stage4_objec
 from loss.phase1_objective import MatchStatistics
 from model.enu_stage4_gaussians import ENUGaussianModel, OPACITY_PRIOR
 from render.enu_gaussian_io import export_field
-from render.enu_gaussians import UnusableRender, fit_render_camera, low_angle_camera, render_gaussians
+from render.enu_gaussians import (UnusableRender, fit_render_camera, low_angle_camera, prepare_gsplat_cuda,
+                                  render_gaussians)
 from scripts.phase1_match import (_distributed_scene_errors, append_event, atomic_json, enu_data_config, phase_name, run_metadata,
                                   save_state, stage_optimizer, stage_scheduler, to_device, validate_config)
 
@@ -752,6 +753,13 @@ def _distributed_main(args, cfg, stack):
     _validate_source(state, cfg, immutable, resume)
     if resume and state.get("distributed", {}).get("execution") != execution:
         raise ValueError("exact resume needs the original trainer, world size and precision; use --init-from to migrate")
+
+    def warmup_renderer():
+        print("[startup] Preparing gsplat CUDA extension on rank 0", flush=True)
+        prepare_gsplat_cuda()
+        print("[startup] gsplat CUDA extension ready", flush=True)
+
+    primary(warmup_renderer)
     if is_main_process():
         print(f"[startup] Loading stage four with {precision} autocast from {path}", flush=True)
     model = ENUGaussianModel(weights, cfg)

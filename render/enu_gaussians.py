@@ -1,7 +1,10 @@
 """Differentiable splatting in physical ENU for crop-local RPC cameras."""
 
 from dataclasses import dataclass
+import fcntl
+from functools import cache
 import math
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -182,8 +185,25 @@ def _project_field(field, camera, side):
     return xy[valid], conics[valid], radius[valid], depth[valid], valid
 
 
+@cache
+def prepare_gsplat_cuda():
+    """Load gsplat once per process, without concurrent edits to its JIT cache."""
+    from torch.utils.cpp_extension import _get_build_directory
+
+    build_dir = Path(_get_build_directory("gsplat_cuda", verbose=False))
+    # gsplat 1.5.3 may delete its build directory and PyTorch's own lock.
+    with (build_dir.parent / ".sat2world-gsplat-cuda.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        from gsplat.cuda._backend import _C
+
+        if _C is None:
+            raise RuntimeError("gsplat CUDA extension is unavailable. Install a compatible CUDA build "
+                               "or configure CUDA_HOME and nvcc in this Python environment.")
+
+
 def render_gaussians(field, camera, side, *, packed=False, with_surface=False):
     """Render colors and alpha, with alpha-normalized Up/depth for diagnostic output."""
+    prepare_gsplat_cuda()
     from gsplat import rasterization
     from gsplat.cuda._wrapper import isect_offset_encode, isect_tiles, rasterize_to_pixels
 
