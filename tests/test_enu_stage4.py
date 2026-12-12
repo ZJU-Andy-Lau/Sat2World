@@ -118,9 +118,13 @@ class Stage4Test(unittest.TestCase):
                 footprint.assert_called_once()
                 eager = Stage4Sampler(scenes, config, 42, 2, "heldout", 512)
                 self.assertEqual(first, eager.scenes[0])
-                args.crops_per_scene = 3
-                with self.assertRaisesRegex(ValueError, "train_crops_per_epoch: saved 2, requested 3"):
-                    _stage4_data(args, cfg)
+                args.crops_per_scene = 1
+                smaller, _, adjusted = _stage4_data(args, cfg)
+                self.assertEqual(adjusted, {**manifest, "train_crops_per_epoch": 1})
+                self.assertEqual(len(smaller), 1)
+                self.assertEqual(json.loads(args.reuse_data_manifest.read_text()), manifest)
+                self.assertEqual(_stage4_data(args, cfg)[2], adjusted)
+
                 args.crops_per_scene = 2
                 args.dataset_fingerprint = "sha256"
                 with self.assertRaisesRegex(ValueError, "dataset_fingerprint: saved.*stat.*requested.*sha256"):

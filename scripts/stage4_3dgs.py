@@ -717,7 +717,6 @@ def _reuse_stage4_data(args, cfg, path):
         "train_root": str(root), "val_root": None, "validation_enabled": False, "validation_crops": 0,
         "val_scene_ids": [], "seed": cfg["seed"], "views": data["views"], "protocol": options["protocol"],
         "min_footprint_iou": data["min_footprint_iou"], "rpc_pixel_space": "crop",
-        "train_crops_per_epoch": len(ids) * args.crops_per_scene,
     }
     mismatches = [f"{key}: saved {manifest.get(key)!r}, requested {value!r}"
                   for key, value in expected.items() if manifest.get(key) != value]
@@ -725,6 +724,9 @@ def _reuse_stage4_data(args, cfg, path):
     fingerprint = args.dataset_fingerprint or (available[0] if len(available) == 1 else "stat")
     if fingerprint not in available:
         mismatches.append(f"dataset_fingerprint: saved {available!r}, requested {fingerprint!r}")
+    saved_crops = manifest.get("train_crops_per_epoch")
+    if type(saved_crops) is not int or saved_crops <= 0 or saved_crops % len(ids):
+        mismatches.append(f"train_crops_per_epoch: saved {saved_crops!r}, expected a positive multiple of {len(ids)} scenes")
     if mismatches:
         raise ValueError(f"{path} must be a stage-four all-scenes data_manifest.json for the same dataset and "
                          f"sampling options. Differences: {'; '.join(mismatches)}")
@@ -741,6 +743,11 @@ def _reuse_stage4_data(args, cfg, path):
     train = Stage4Sampler(scenes, data, cfg["seed"], args.crops_per_scene, options["protocol"], options["render_side"],
                           single_source=options.get("cross_view_render_weight", 0.) > 0, defer_footprints=True)
     train.excluded_scenes = excluded
+    if saved_crops != len(train):
+        # The scene index and source fingerprints are independent of the run's crop budget.
+        # The resulting manifest is still compared with the checkpoint on exact resume.
+        manifest["train_crops_per_epoch"] = len(train)
+        print(f"[startup][data-manifest] crops per epoch for this run: {saved_crops} -> {len(train)}", flush=True)
     print(f"[startup][data-manifest] reused {len(scenes)} scenes, {len(train)} crops per epoch; "
           "RPC footprints will be prepared on first use", flush=True)
     return train, None, manifest

@@ -59,9 +59,9 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 --reuse-data-manifest ./work_dirs/stage4_jax_512_full_from_stage3_ddp/data_manifest.json
 ```
 
-参数指向旧运行目录的 `data_manifest.json`。保留 `--all-scenes`、相同数据根和裁块数量，以及原有的 TIFF 索引目录。启动时只读取两份现成 JSON，核对路径与场景清单，复用已记录的文件指纹。各 rank 在自己首次用到场景时计算 RPC 裁块可用范围，并在进程内缓存。预检在此流程中是可选的。
+参数指向旧运行目录的 `data_manifest.json`。保留 `--all-scenes`、相同数据根和原有的 TIFF 索引目录。启动时只读取两份现成 JSON，核对路径与场景清单，复用已记录的文件指纹。新训练可用不同的 `--crops-per-scene`，本次运行的清单会记录新的每轮裁块数。各 rank 在自己首次用到场景时计算 RPC 裁块可用范围，并在进程内缓存。预检在此流程中是可选的。
 
-`--reuse-data-manifest` 适用于源文件保持不变的情况。若换数据或修改源文件，重新走常规启动或完整预检。清单可以用于从阶段三初始化的新训练。复用清单时，如果命令未指定指纹算法，沿用清单已记录的算法。路径或采样参数不一致时，启动日志会列出字段及其保存值和请求值。续训时由 checkpoint 核对完整训练清单与原配置。
+`--reuse-data-manifest` 适用于源文件保持不变的情况。若换数据或修改源文件，重新走常规启动或完整预检。清单可以用于从阶段三初始化的新训练。复用清单时，如果命令未指定指纹算法，沿用清单已记录的算法。路径或采样参数不一致时，启动日志会列出字段及其保存值和请求值。续训时由 checkpoint 核对完整训练清单与原配置，续训命令使用该 checkpoint 原有的 `--crops-per-scene`。
 
 ## 慢 NAS 上一次预检，多次启动
 
