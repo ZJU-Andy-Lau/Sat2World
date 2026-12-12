@@ -102,9 +102,16 @@ class Phase1TensorBoard:
         self.writer.close()
 
     def scalars(self, prefix, values, cursor):
-        for key, value in values.items():
-            if isinstance(value, (int, float)) and math.isfinite(value):
-                self.writer.add_scalar(f"{prefix}/{key}", value, cursor)
+        self.scalars_many({prefix: values}, cursor)
+
+    def scalars_many(self, groups, cursor):
+        from tensorboard.compat.proto.summary_pb2 import Summary
+
+        values = [Summary.Value(tag=f"{prefix}/{key}", simple_value=float(value))
+                  for prefix, scalars in groups.items() for key, value in scalars.items()
+                  if isinstance(value, (int, float)) and math.isfinite(value)]
+        if values:
+            self.writer._get_file_writer().add_summary(Summary(value=values), cursor)
 
     def preview(self, sample, examples, epoch, cursor, *, split="train"):
         rgb = correspondence_preview(sample, examples, epoch, self.maximum)

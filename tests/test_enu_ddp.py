@@ -154,9 +154,8 @@ def _stage4_worker(rank, location):
         def preview(self, sample, examples, epoch, cursor):
             previews.append(cursor)
 
-        def scalars(self, prefix, values, cursor):
-            if prefix == "train/update/3dgs":
-                assert "render_valid" in values
+        def scalars_many(self, groups, cursor):
+            assert "render_valid" in groups["train/update/3dgs"]
 
         def flush(self):
             pass

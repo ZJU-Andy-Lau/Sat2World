@@ -926,6 +926,11 @@ def _distributed_main(args, cfg, stack):
     def record(event):
         append_event(events, event, console=event["event"] not in {"batch", "update", "skipped", "epoch"})
 
+    def record_many(records):
+        payload = "".join(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n" for row in records)
+        with events.open("a", encoding="utf-8") as stream:
+            stream.write(payload)
+
     if resume:
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
@@ -1025,7 +1030,7 @@ def _distributed_main(args, cfg, stack):
                       checkpoint=checkpoint, record=record, precision=precision, scaler=scaler, workers=args.workers,
                       monitor=writer, validation=validation_pass if validation is not None else None,
                       control_group=control, clip_gradients=clip, render_preview=preview,
-                      validation_interval=options["eval_interval"])
+                      validation_interval=options["eval_interval"], record_many=record_many)
 
 
 @elastic_record

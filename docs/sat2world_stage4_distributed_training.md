@@ -45,6 +45,12 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 
 可从本机使用 SSH 将服务器 6010 端口转发到本地，然后访问 `http://127.0.0.1:6010`。
 
+## 更新耗时与日志写入
+
+终端 `dt` 统计一次更新到报告归集结束。TensorBoard 中的 `train/update/runtime/wall_seconds` 统计相邻两次报告间的墙钟间隔，包含上一更新随后的日志、预览归档或保存等等待。相同分组下，`previous_jsonl_seconds`、`previous_console_seconds`、`previous_tensorboard_seconds` 和 `previous_checkpoint_seconds` 记录上一更新对应的写入环节。未保存时 checkpoint 项为零。
+
+每步 TensorBoard 的标量合并写为一条事件，保留每条曲线的标签和值。JSONL 的逐场景和更新记录也合为一次追加，记录本身仍为独立的 JSON 行。可用原命令继续已有训练，合批及新增计时字段不影响 checkpoint 兼容性。
+
 ## 从已有阶段四运行快速启动
 
 同一份固定数据已经在另一节点成功开始阶段四全量训练时，可以在新节点的原启动命令加入：

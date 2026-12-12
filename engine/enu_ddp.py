@@ -262,11 +262,11 @@ def _average(records, field):
 
 
 def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, monitor, record,
-                  *, geometry_stage, report_sync_seconds):
+                  *, geometry_stage, report_sync_seconds, record_many=None, extra_runtime=None):
     active = sorted((row for reports, _, _ in rows for row in reports), key=lambda row: row["cursor"])
     peaks = [peak for _, peak, _ in rows if peak is not None]
     runtime = {"seconds": elapsed, "gradient_norm": norm, "report_sync_seconds": report_sync_seconds,
-               "max_input_wait_seconds": max(input_wait for _, _, input_wait in rows)}
+               "max_input_wait_seconds": max(input_wait for _, _, input_wait in rows), **(extra_runtime or {})}
     runtime["elapsed_seconds"] = progress.get("elapsed_seconds", 0.)
     runtime["eta_seconds"] = runtime["elapsed_seconds"] * (crops * epochs - progress["cursor"]) / progress["cursor"]
     if peaks:
@@ -277,7 +277,6 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
         row["epoch"], row["batch"] = divmod(row["cursor"] - 1, crops)
         row["epoch"] += 1
         row["batch"] += 1
-        record(row)
     loss, errors = _average(active, "loss"), _average(active, "errors")
     gaussian_rows = [row for row in active if "gaussians" in row]
     gaussian_metrics = {"gaussians": _average(gaussian_rows, "gaussians")} if gaussian_rows else {}
@@ -288,7 +287,7 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
     event = {"event": "update" if valid else "skipped", "step": progress["step"], "cursor": progress["cursor"],
              "epoch": epoch, "samples": len(active), "loss": loss, "errors": errors,
              "supports": dict(support), "learning_rates": rates, **runtime, **gaussian_metrics}
-    record(event)
+    records = [*active, event]
 
     if valid:
         for field in fields:
@@ -298,31 +297,42 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
                     count, total = sums.get(key, (0, 0.))
                     sums[key] = (count + 1, total + value)
 
-    console = {**event, "batch": active[-1]["batch"], "batches_per_epoch": crops,
-               "status": "ok" if valid else "skipped"}
-    print(format_batch_line(console, epochs, geometry_stage, first_batch=active[0]["batch"],
-                            view_counts=[len(row["views"]) for row in active], update=event["step"]), flush=True)
-    if monitor:
-        for name, values in (("loss", loss), ("error", errors), ("support", support), ("lr", rates),
-                             ("runtime", runtime)):
-            monitor.scalars(f"train/update/{name}", values, progress["cursor"])
-        if gaussian_metrics:
-            monitor.scalars("train/update/3dgs", gaussian_metrics["gaussians"], progress["cursor"])
+    summaries = {f"train/update/{name}": values
+                 for name, values in (("loss", loss), ("error", errors), ("support", support), ("lr", rates),
+                                      ("runtime", runtime))}
+    if gaussian_metrics:
+        summaries["train/update/3dgs"] = gaussian_metrics["gaussians"]
     if progress["cursor"] % crops == 0:
         epoch_report = {"event": "epoch", "epoch": epoch, "step": progress["step"], "cursor": progress["cursor"]}
         for field in fields:
             sums = progress.pop(f"epoch_{field}", {})
             epoch_report[field] = {key: total / count for key, (count, total) in sums.items()}
-            if monitor:
-                name = "3dgs" if field == "gaussians" else field
-                monitor.scalars(f"train/epoch/{name}", epoch_report[field], progress["cursor"])
-        record(epoch_report)
+            name = "3dgs" if field == "gaussians" else field
+            summaries[f"train/epoch/{name}"] = epoch_report[field]
+        records.append(epoch_report)
+
+    started = time.perf_counter()
+    if record_many is None:
+        for row in records:
+            record(row)
+    else:
+        record_many(records)
+    logged = time.perf_counter()
+    console = {**event, "batch": active[-1]["batch"], "batches_per_epoch": crops,
+               "status": "ok" if valid else "skipped"}
+    print(format_batch_line(console, epochs, geometry_stage, first_batch=active[0]["batch"],
+                            view_counts=[len(row["views"]) for row in active], update=event["step"]), flush=True)
+    printed = time.perf_counter()
+    if monitor:
+        monitor.scalars_many(summaries, progress["cursor"])
+    return {"previous_jsonl_seconds": logged - started, "previous_console_seconds": printed - logged,
+            "previous_tensorboard_seconds": time.perf_counter() - printed}
 
 
 def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progress, stop,
                       *, objective, to_device, errors, checkpoint, record, precision, scaler,
                       workers=0, monitor=None, validation=None, control_group=None,
-                      clip_gradients=None, render_preview=None, validation_interval=None):
+                      clip_gradients=None, render_preview=None, validation_interval=None, record_many=None):
     options = cfg["train"]
     crops, epochs, world = len(sampler), options["max_epochs"], get_world_size()
     stage4 = cfg.get("stage4")
@@ -337,6 +347,8 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
     params = [parameter for parameter in model.parameters() if parameter.requires_grad]
     total_start = time.perf_counter()
     elapsed_before = progress.get("elapsed_seconds", 0.)
+    previous_report_end = None
+    previous_io = {}
 
     def save():
         states = _gather_primary(capture_rng_state(device), control_group)
@@ -452,10 +464,16 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                 rows = _gather_primary((reports, peak, input_wait), control_group)
                 if is_main_process():
                     report_end = time.perf_counter()
-                    _rank0_report(rows, valid, norm if math.isfinite(norm) else None, rates, progress, crops, epochs,
-                                  report_end - start, monitor, record,
-                                  geometry_stage=cfg.get("training_stage") == "geometry",
-                                  report_sync_seconds=report_end - report_start)
+                    extra_runtime = None
+                    if stage4 is not None and previous_report_end is not None:
+                        extra_runtime = {**previous_io, "wall_seconds": report_end - previous_report_end}
+                    previous_io = _rank0_report(
+                        rows, valid, norm if math.isfinite(norm) else None, rates, progress, crops, epochs,
+                        report_end - start, monitor, record, geometry_stage=cfg.get("training_stage") == "geometry",
+                        report_sync_seconds=report_end - report_start, record_many=record_many,
+                        extra_runtime=extra_runtime,
+                    )
+                    previous_report_end = report_end
                 if stage4 is not None and progress["failed_renders"] >= stage4["max_consecutive_render_failures"]:
                     save()
                     raise RuntimeError("too many consecutive distributed updates without a valid rendering")
@@ -473,7 +491,12 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                     primary_result(validation, group=control_group)
                 due = valid and progress["step"] % options["checkpoint_interval"] == 0
                 if epoch_done or final or due or stop_requested or validation_due:
+                    save_start = time.perf_counter()
                     save()
+                    if stage4 is not None and is_main_process():
+                        previous_io["previous_checkpoint_seconds"] = time.perf_counter() - save_start
+                elif stage4 is not None and is_main_process():
+                    previous_io["previous_checkpoint_seconds"] = 0.
                 if stop_requested:
                     if is_main_process():
                         record({"event": "interrupted", "step": progress["step"], "cursor": progress["cursor"]})
