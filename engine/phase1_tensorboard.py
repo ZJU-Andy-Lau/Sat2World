@@ -142,3 +142,23 @@ class Phase1TensorBoard:
 
     def flush(self):
         self.writer.flush()
+
+
+
+class Stage4TensorBoard(Phase1TensorBoard):
+    """Store only the primary error curves for Gaussian training."""
+
+    errors = ("affine_error_px", "height_error_m", "xy_error_m", "match_error_px", "render_loss")
+
+    def scalars_many(self, groups, cursor):
+        primary = {}
+        if "train" in groups:
+            primary["train"] = groups["train"]
+        elif "train/update/error" in groups:
+            primary["train"] = {**groups.get("train/update/3dgs", {}), **groups["train/update/error"]}
+        if "validation" in groups:
+            primary["validation"] = groups["validation"]
+        super().scalars_many(
+            {split: {key: values[key] for key in self.errors if key in values} for split, values in primary.items()},
+            cursor,
+        )

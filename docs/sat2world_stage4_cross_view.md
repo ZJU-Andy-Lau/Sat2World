@@ -28,6 +28,6 @@ python -m scripts.stage4_3dgs \
 
 ## TensorBoard
 
-`train/cross_view/*` 记录每个 epoch 第一个有效配对，`validation/cross_view/*` 记录每次评估第一个有效配对。包含源图、单源渲染、目标真值、误差、alpha 和有效重叠掩码，`pair` 记录源视图与目标视图编号。同一工作目录也提供 `cross_view_loss`、`cross_view_psnr` 和 `cross_view_ssim` 曲线。
+`train/cross_view/*` 记录每个 epoch 第一个有效配对，`validation/cross_view/*` 记录每次评估第一个有效配对。包含源图、单源渲染、目标真值、误差、alpha 和有效重叠掩码，`pair` 记录源视图与目标视图编号。单源损失、PSNR 和 SSIM 可在同一工作目录的训练事件与验证记录中查看。
 
 样例使用本机 RTX 4090 验证。前 12 个更新全部有有效单源损失，逐步核对总损失确认单源项参与优化。固定验证清单中五个有效目标都产生了单源结果。从第 12 步续训到第 13 步后，训练和验证面板均有新图写入。TensorBoard 网页已实测读到训练和验证共 12 个单源图像标签。样例事件位于 `work_dirs/stage4_cross_view_accept/joint/tensorboard`。

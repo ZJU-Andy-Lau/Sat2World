@@ -6,7 +6,7 @@
 
 1. **全量数据与分片。** rank 0 构造并缓存场景索引，通过 CPU/Gloo 控制组向各 rank 广播采样器和数据清单。每轮所有合格训练场景各占 `--crops-per-scene` 个裁块。默认留出 RPC 协议使用三至四张源图和一张监督图，因此一个场景至少需要四张能裁块的影像。索引过滤原因写入 `data_manifest.json`。场景排列、首视图、扰动和裁块由原 `SceneSamples`、`SceneCursors` 与在线 ENU 采样器生成。留出 RGB 只在监督路径读取。采用 `--all-scenes` 时整份训练根参加训练，仍有每个组合内部的留出渲染监督。独立验证集通过另一目录提供。
 2. **前后向与失败处理。** 每卡每微步处理一个场景。阶段三及 3DGS 的损失都在同一个 DDP forward 内计算，NCCL 负责梯度归约。每次更新最多使用卡数乘 `--accumulate-steps` 个场景。尾批空位和不可用裁块用零权重参与同步，梯度按有损失的真实场景数求平均。融合渲染失败但有几何监督时，保留该场景的几何更新。任一 rank 的非有限损失或梯度使所有 rank 一起跳过更新。几何与高斯头保留原有独立裁剪。A100 的 `--precision auto` 选择 BF16，V100 选择 FP16 并启用 GradScaler。RPC/gsplat 数值路径继续使用既有全精度计算。
-3. **日志。** 沿用原 `E B V U L M A I H XY 3D R dt T ETA` 单行格式，在耗时前增加 `RL` 融合渲染损失、`P` 融合 PSNR、`XP` 单源跨视 PSNR、`GS` 高斯数量和 `AC` alpha 覆盖率。每行汇总一个全局更新。坏裁块及渲染失败原因可在 `events.jsonl` 的场景记录中查看。TensorBoard 保留 `train/update/{loss,error,support,lr,runtime}`、原轮级几何/匹配曲线与可视化，增加 `train/update/3dgs`、`train/epoch/3dgs` 和独立验证的 `validation/3dgs`。只有 rank 0 写事件。训练和验证继续使用 `*/render` 与 `*/cross_view` 图像标签，512 全点配置包含 `*/render/low_view_rgb` 约 45° 的预览。
+3. **日志。** 沿用原 `E B V U L M A I H XY 3D R dt T ETA` 单行格式，在耗时前增加 `RL` 融合渲染损失、`P` 融合 PSNR、`XP` 单源跨视 PSNR、`GS` 高斯数量和 `AC` alpha 覆盖率。每行汇总一个全局更新。坏裁块及渲染失败原因可在 `events.jsonl` 的场景记录中查看。TensorBoard 在 `train` 和 `validation` 下只写仿射、高程、XY、匹配和渲染损失五项标量。只有 rank 0 写事件。训练和验证继续使用 `*/render` 与 `*/cross_view` 图像标签，512 全点配置包含 `*/render/low_view_rgb` 约 45° 的预览。
 4. **提交和恢复。** rank 0 持有运行目录锁。每次提交记录模型、优化器、调度器、GradScaler、每 rank RNG、全局样本游标、轮级累加器与 JSONL 的提交字节位置。保存由原子替换完成，在初始、配置间隔、轮末、验证、达到停止点或收到可处理信号时执行。重启时回滚未提交日志并恢复 TensorBoard 游标。精确恢复要求卡数、精度、数据清单及有效配置一致。阶段三 checkpoint、旧单卡阶段四 checkpoint 以及换卡数的 checkpoint 均通过 `--init-from` 在新目录初始化，重建优化器和调度器。
 
 ## 服务器准备
@@ -47,7 +47,7 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 
 ## 更新耗时与日志写入
 
-终端 `dt` 统计一次更新到报告归集结束。TensorBoard 中的 `train/update/runtime/wall_seconds` 统计相邻两次报告间的墙钟间隔，包含上一更新随后的日志、预览归档或保存等等待。相同分组下，`previous_jsonl_seconds`、`previous_console_seconds`、`previous_tensorboard_seconds` 和 `previous_checkpoint_seconds` 记录上一更新对应的写入环节。未保存时 checkpoint 项为零。
+终端 `dt` 统计一次更新到报告归集结束。JSONL 更新记录中的 `wall_seconds` 统计相邻两次报告间的墙钟间隔，包含上一更新随后的日志、预览归档或保存等等待。`previous_jsonl_seconds`、`previous_console_seconds`、`previous_tensorboard_seconds` 和 `previous_checkpoint_seconds` 记录上一更新对应的写入环节。未保存时 checkpoint 项为零。
 
 每步 TensorBoard 的标量合并写为一条事件，保留每条曲线的标签和值。JSONL 的逐场景和更新记录也合为一次追加，记录本身仍为独立的 JSON 行。可用原命令继续已有训练，合批及新增计时字段不影响 checkpoint 兼容性。
 

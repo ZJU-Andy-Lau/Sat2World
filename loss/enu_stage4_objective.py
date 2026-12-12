@@ -154,6 +154,10 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
         if optimize_geometry:
             total = geometry[0]
             metrics["geometry_loss"] = float(total.detach())
+            if diagnostics is None:
+                match_error = geometry[3].match_error_px()
+                if match_error is not None:
+                    metrics["match_error_px"] = match_error
     try:
         observed, correction, rgb, mask, sources = render_target(sample, inputs, surface)
         up_range = cfg["data"]["fit"]["up_range_m"]

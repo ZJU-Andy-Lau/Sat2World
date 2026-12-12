@@ -27,7 +27,7 @@ from engine.distributed import get_world_size, init_distributed, is_main_process
 from engine.enu_ddp import (SceneCursors, SceneSamples, _scene_loader, _stop_signals, amp_context,
                             check_single_node, cpu_control_group, grad_scaler, primary_result,
                             resolve_precision, train_distributed, truncate_event_log)
-from engine.phase1_tensorboard import Phase1TensorBoard
+from engine.phase1_tensorboard import Stage4TensorBoard
 from engine.stage4_selection import select_render_checkpoint, validate_selection_options
 from loss.enu_stage4_objective import distributed_stage4_objective, stage4_objective
 from loss.phase1_objective import MatchStatistics
@@ -321,7 +321,7 @@ def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False, capture
                              "render_failure": sample["crop_failure"]})
                 continue
             inputs, labels = to_device(sample, device)
-            diagnostic = {} if cursor is not None else None
+            diagnostic = {} if cursor is not None or writer is not None else None
             with amp_context(device, precision):
                 total, metrics, artifact = stage4_objective(
                     model, inputs, labels, sample, cfg, update=step, baseline=baseline, train=False,
@@ -334,7 +334,7 @@ def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False, capture
                 loss_rows.append({"total": float(geo_loss if total is None else total + geo_loss),
                                   **{key: float(value) for key, value in losses.items()},
                                   **{key: metrics[key] for key in ("render_loss", "cross_view_loss") if key in metrics}})
-                if writer and not shown and "export" in extra:
+                if writer and cursor is not None and not shown and "export" in extra:
                     writer.geometry_preview(sample, extra["export"], "validation/geometry", tensorboard_step)
                     writer.preview(sample, examples, 0, tensorboard_step, split="validation")
             if artifact is not None:
@@ -358,13 +358,7 @@ def evaluate(model, sampler, cfg, args, writer, step, *, baseline=False, capture
         result.update(matching=matching.report(), geometry=_mean(geometry_rows), loss=_mean(loss_rows))
     atomic_json(args.work_dir / f"{kind}_{step:06d}.json", result)
     if writer:
-        writer.scalars("validation", summary, tensorboard_step)
-        if cursor is not None:
-            writer.scalars("validation/loss", result["loss"], tensorboard_step)
-            writer.scalars("validation/geometry", result["geometry"], tensorboard_step)
-            writer.scalars("validation/matching/all", result["matching"], tensorboard_step)
-            writer.scalars("validation/matching/online", result["matching"], tensorboard_step)
-            writer.scalars("validation/3dgs", summary, tensorboard_step)
+        writer.scalars("validation", {**summary, "match_error_px": matching.match_error_px()}, tensorboard_step)
     print(json.dumps({"event": kind, "step": step, **summary}), flush=True)
     return result, export
 
@@ -470,9 +464,6 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer, *, ge
                 promoted = True
         append_event(log, {"event": "selection", "step": step, "cursor": progress["cursor"],
                            **decision, "promoted": promoted})
-        if writer:
-            writer.scalars("validation/selection", {"accepted": int(decision["accepted"]),
-                                                    "promoted": int(promoted)}, step)
         if promoted:
             directory = write_export(cfg, args.work_dir, export, selected_step=step)
             if directory is not None:
@@ -635,7 +626,7 @@ def _local_main(args, cfg):
         print(f"stage four {options['mode']} · {options['protocol']} · {options['projection']} · "
               f"grid {prediction_side} · render {options['render_side']} · {capacity} · "
               f"{len(sampler)} crops/epoch · checkpoint {path}", flush=True)
-        writer = (stack.enter_context(Phase1TensorBoard(work, cfg["tensorboard"],
+        writer = (stack.enter_context(Stage4TensorBoard(work, cfg["tensorboard"],
                                                        state["progress"]["cursor"] if resume else 0))
                   if cfg["stage4"]["tensorboard"] else None)
         if writer is not None:
@@ -953,7 +944,7 @@ def _distributed_main(args, cfg, stack):
     def open_tensorboard():
         nonlocal writer
         if options["tensorboard"] and cfg["tensorboard"].get("enabled"):
-            writer = stack.enter_context(Phase1TensorBoard(work, cfg["tensorboard"], progress["cursor"]))
+            writer = stack.enter_context(Stage4TensorBoard(work, cfg["tensorboard"], progress["cursor"]))
             record({"event": "tensorboard", "log_dir": str(writer.path)})
 
     primary(open_tensorboard)
@@ -1010,9 +1001,6 @@ def _distributed_main(args, cfg, stack):
             if directory is not None:
                 progress["best_selection"]["export"] = directory
         record({"event": "selection", "step": step, "cursor": progress["cursor"], **decision, "promoted": best_pending})
-        if writer:
-            writer.scalars("validation/selection", {"accepted": int(decision["accepted"]),
-                                                    "promoted": int(best_pending)}, progress["cursor"])
 
     def preview(monitor, artifact, cursor, *, fused, cross):
         if fused:

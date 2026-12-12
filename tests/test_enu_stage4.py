@@ -12,6 +12,7 @@ import torch
 
 from dataset.enu_stage4_dataset import Stage4Sampler, _coverage
 from dataset.io import SceneRecord, ViewRecord, _scene_index_path, _scenes_to_manifest_dict
+from engine.phase1_tensorboard import Stage4TensorBoard
 from engine.stage4_selection import select_render_checkpoint
 from geometry.enu_rpc import CropCamera
 from geometry.phase1_geometry import GRID, SIZE
@@ -26,6 +27,31 @@ from test_enu_pipeline import linear_rpc
 
 
 class Stage4Test(unittest.TestCase):
+    def test_tensorboard_keeps_only_primary_stage_four_scalars(self):
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+        with tempfile.TemporaryDirectory() as folder:
+            with Stage4TensorBoard(Path(folder), {"max_visual_points": 4}, 0) as writer:
+                metrics = dict(affine_error_px=1.2, height_error_m=2.1, xy_error_m=.5, match_error_px=4.1,
+                               render_loss=.15, psnr=20., total_loss=10.)
+                writer.scalars("train", metrics, 1)
+                writer.scalars_many({"train/update/error": {**metrics, "match_error_px": 4.5},
+                                     "train/update/3dgs": {"render_loss": .14, "psnr": 21.},
+                                     "train/update/runtime": {"wall_seconds": 2.},
+                                     "train/epoch/errors": metrics}, 2)
+                writer.scalars("validation", metrics, 2)
+                writer.scalars("validation/selection", {"accepted": 1}, 2)
+                writer.scalars("matches", {"epoch": 1}, 2)
+                writer.writer.add_image("train/render/rgb", torch.rand(3, 8, 8), 2)
+
+            events = EventAccumulator(str(writer.path)).Reload()
+            tags = events.Tags()
+            expected = {"affine_error_px", "height_error_m", "xy_error_m", "match_error_px", "render_loss"}
+            self.assertEqual(set(tags["scalars"]), {f"{split}/{key}" for split in ("train", "validation")
+                                                     for key in expected})
+            self.assertAlmostEqual(events.Scalars("train/match_error_px")[-1].value, 4.5)
+            self.assertIn("train/render/rgb", tags["images"])
+
     def test_prepared_data_preserves_sampler_and_skips_source_access(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "unmounted"
