@@ -698,20 +698,37 @@ def _reuse_stage4_data(args, cfg, path):
     data = _sampler_data_config(args, cfg)
     options = cfg["stage4"]
     print(f"[startup][data-manifest] loading {path}", flush=True)
-    with path.open(encoding="utf-8") as stream:
-        manifest = json.load(stream)
-    ids = manifest.get("train_scene_ids", [])
+    try:
+        with path.open(encoding="utf-8") as stream:
+            manifest = json.load(stream)
+    except FileNotFoundError as error:
+        raise FileNotFoundError(f"{path} is missing. Point --reuse-data-manifest to an existing stage-four run manifest.") from error
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{path} must contain a stage-four data manifest object")
+    ids = manifest.get("train_scene_ids")
+    if not isinstance(ids, list) or not ids:
+        raise ValueError(f"{path} must contain a nonempty train_scene_ids list from a stage-four run")
     excluded = manifest.get("excluded_train_scenes", [])
+    saved_root = manifest.get("train_root")
+    if isinstance(saved_root, str) and root in Path(saved_root).parents:
+        # Match discovery on the full startup path when --data-root names a wrapper directory.
+        root = discover_root(root)
     expected = {
         "train_root": str(root), "val_root": None, "validation_enabled": False, "validation_crops": 0,
         "val_scene_ids": [], "seed": cfg["seed"], "views": data["views"], "protocol": options["protocol"],
         "min_footprint_iou": data["min_footprint_iou"], "rpc_pixel_space": "crop",
         "train_crops_per_epoch": len(ids) * args.crops_per_scene,
     }
-    fingerprint = args.dataset_fingerprint or "stat"
-    source_entries = manifest.get(f"source_{fingerprint}")
-    if not ids or not isinstance(source_entries, dict) or any(manifest.get(k) != v for k, v in expected.items()):
-        raise ValueError(f"{path} must be a stage-four all-scenes data_manifest.json for the same dataset and sampling options")
+    mismatches = [f"{key}: saved {manifest.get(key)!r}, requested {value!r}"
+                  for key, value in expected.items() if manifest.get(key) != value]
+    available = [kind for kind in ("stat", "sha256") if isinstance(manifest.get(f"source_{kind}"), dict)]
+    fingerprint = args.dataset_fingerprint or (available[0] if len(available) == 1 else "stat")
+    if fingerprint not in available:
+        mismatches.append(f"dataset_fingerprint: saved {available!r}, requested {fingerprint!r}")
+    if mismatches:
+        raise ValueError(f"{path} must be a stage-four all-scenes data_manifest.json for the same dataset and "
+                         f"sampling options. Differences: {'; '.join(mismatches)}")
+    source_entries = manifest[f"source_{fingerprint}"]
     index = {scene.scene_id: scene for scene in read_cached_scene_index(root, args.data_index_cache)}
     if (len(set(ids)) != len(ids) or set(ids) & {item["scene"] for item in excluded}
             or set(index) != set(ids) | {item["scene"] for item in excluded}):

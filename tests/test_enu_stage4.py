@@ -119,7 +119,25 @@ class Stage4Test(unittest.TestCase):
                 eager = Stage4Sampler(scenes, config, 42, 2, "heldout", 512)
                 self.assertEqual(first, eager.scenes[0])
                 args.crops_per_scene = 3
-                with self.assertRaisesRegex(ValueError, "same dataset and sampling options"):
+                with self.assertRaisesRegex(ValueError, "train_crops_per_epoch: saved 2, requested 3"):
+                    _stage4_data(args, cfg)
+                args.crops_per_scene = 2
+                args.dataset_fingerprint = "sha256"
+                with self.assertRaisesRegex(ValueError, "dataset_fingerprint: saved.*stat.*requested.*sha256"):
+                    _stage4_data(args, cfg)
+                args.dataset_fingerprint = None
+
+                manifest["source_sha256"] = {path: "test-digest" for path in manifest.pop("source_stat")}
+                args.reuse_data_manifest.write_text(json.dumps(manifest))
+                (root / "scene_17" / "view_0").mkdir(parents=True)
+                args.data_root = str(root.parent)
+                fresh, _, installed = _stage4_data(args, cfg)
+                self.assertEqual(installed, manifest)
+                self.assertEqual(len(fresh), 2)
+                self.assertEqual(fresh.excluded_scenes, excluded)
+                missing_manifest = Path(folder) / "missing" / "data_manifest.json"
+                args.reuse_data_manifest = missing_manifest
+                with self.assertRaisesRegex(FileNotFoundError, "Point --reuse-data-manifest"):
                     _stage4_data(args, cfg)
 
     def test_raw_raster_index_is_rejected_without_rebuilding_or_overwriting_it(self):
