@@ -45,6 +45,12 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 
 可从本机使用 SSH 将服务器 6010 端口转发到本地，然后访问 `http://127.0.0.1:6010`。
 
+## 更换节点后排查数据索引
+
+索引按真实数据根绝对路径查找。即使 JSON 文件不变，命中前仍会检查数据根、场景目录、视图目录和 RGB 文件的元数据，包括大小、mtime 和 ctime。索引只缓存路径与 TIFF 尺寸。运行清单还会单独计算 RGB、DSM、RPC 的文件指纹。
+
+启动日志标出 `Resolved training root`、`lookup`、`verifying`、`hit`、RPC 裁块可用范围和文件指纹。有效索引可直接读取，只有缺失、失效或主动刷新时才等写锁。命令加 `--preflight-only` 可以不启动模型或 gsplat，只验证数据准备。单机排查时直接用 `python -m scripts.stage4_3dgs`，用独立的 `--work-dir` 记录结果，并保留训练使用的 `--data-index-cache`。NAS 上的缓存路径需要排查时，可把已存在的原样 JSON 复制到节点本地目录并通过 `--data-index-cache` 指向该目录，数据元数据仍会校验。
+
 ## gsplat 首次构建失败
 
 若日志同时出现 `getcwd`、无法创建 CUDA 对象文件和 gsplat 构建目录的 `lock` 或 `.so` 丢失，先更新此分支，然后在服务器上选择一个新的本机扩展缓存目录。V100 用 `7.0`，A100 用 `8.0`，按实际设备选择。使用同一个缓存目录重跑可以复用编译结果。

@@ -308,10 +308,38 @@ def _scene_index_stamps(root: Path, scenes: Sequence[SceneRecord]) -> dict:
             image = Path(view.image_path)
             paths.update((image, image.parent, image.parent.parent))
     stamps = {}
-    for path in sorted(paths):
+    start = last_progress = time.monotonic()
+    for count, path in enumerate(sorted(paths), 1):
         info = path.stat()
         stamps[str(path.relative_to(root))] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        now = time.monotonic()
+        if now - last_progress >= 10.:
+            print(f"[startup][data-index] checked {count}/{len(paths)} paths ({now - start:.1f}s)", flush=True)
+            last_progress = now
     return stamps
+
+
+def _read_valid_scene_index(root, path, *, previous=None):
+    revision = None
+    try:
+        with path.open(encoding="utf-8") as stream:
+            stat = os.fstat(stream.fileno())
+            revision = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if revision == previous:
+                return None, revision
+            payload = json.load(stream)
+        scenes = _manifest_dict_to_scenes(root, payload)
+        if scenes and payload["root"] == str(root):
+            saved_stamps = payload["index_stamps"]
+            print(f"[startup][data-index] verifying {path} ({len(saved_stamps)} paths)", flush=True)
+            started = time.monotonic()
+            if saved_stamps == _scene_index_stamps(root, scenes):
+                print(f"[startup][data-index] hit {path} ({len(scenes)} scenes, "
+                      f"{time.monotonic() - started:.1f}s validation)", flush=True)
+                return scenes, revision
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return None, revision
 
 
 def load_or_build_scene_index(root_dir, cache_dir, *, refresh=False) -> list[SceneRecord]:
@@ -320,20 +348,25 @@ def load_or_build_scene_index(root_dir, cache_dir, *, refresh=False) -> list[Sce
 
     root = Path(root_dir).expanduser().resolve(strict=True)
     cache = Path(cache_dir).expanduser()
-    cache.mkdir(parents=True, exist_ok=True)
     path = cache / f"{sha256(os.fsencode(root)).hexdigest()}.json"
-    with path.with_suffix(".lock").open("a") as lock:
+    print(f"[startup][data-index] lookup {path} for {root}", flush=True)
+    revision = None
+    if not refresh:
+        # os.replace publishes a complete index, so readers need no writer lock on a hit.
+        scenes, revision = _read_valid_scene_index(root, path)
+        if scenes is not None:
+            return scenes
+
+    cache.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(".lock")
+    print(f"[startup][data-index] acquiring rebuild lock {lock_path}", flush=True)
+    with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not refresh:
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-                scenes = _manifest_dict_to_scenes(root, payload)
-                if (scenes and payload["root"] == str(root)
-                        and payload["index_stamps"] == _scene_index_stamps(root, scenes)):
-                    print(f"[startup][data-index] hit {path} ({len(scenes)} scenes)", flush=True)
-                    return scenes
-            except (OSError, ValueError, TypeError, KeyError, AttributeError):
-                pass
+            # Another process may have published a new index while we waited.
+            scenes, _ = _read_valid_scene_index(root, path, previous=revision)
+            if scenes is not None:
+                return scenes
         reason = "refresh requested" if refresh else "missing, stale or invalid index"
         print(f"[startup][data-index] scanning {root} ({reason})", flush=True)
         scenes = scan_dataset_root(root)

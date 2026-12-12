@@ -95,7 +95,8 @@ class PhaseOneEpochTest(unittest.TestCase):
                 self.assertEqual(load_or_build_scene_index(root, cache, refresh=True), expected)
                 next(cache.glob("*.json")).write_text("{")
                 self.assertEqual(load_or_build_scene_index(root, cache), expected)
-                self.assertEqual(load_or_build_scene_index(root, cache), expected)
+                with patch("fcntl.flock", side_effect=AssertionError("cache hits must not take the writer lock")):
+                    self.assertEqual(load_or_build_scene_index(root, cache), expected)
                 self.assertEqual(inspect.call_count, 4)
 
     def test_default_enu_phases_share_sampler_and_encoder_settings(self):

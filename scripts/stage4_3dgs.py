@@ -167,7 +167,7 @@ def _identity(samplers):
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
 
 
-def _samplers(args, cfg):
+def _samplers(args, cfg, *, roots=None):
     options, seed = cfg["stage4"], cfg["seed"]
     data = enu_data_config(cfg)
     if options["protocol"] == "heldout":
@@ -179,12 +179,20 @@ def _samplers(args, cfg):
     data["merge_val_into_train"] = False
     single_source = options.get("cross_view_render_weight", 0.) > 0
     refresh = getattr(args, "refresh_data_index", False)
-    prototype = source_index(args.data_root, args.data_index_cache, refresh=refresh)
+    if roots is None:
+        index, train_root, val_root = source_index, args.data_root, args.val_root
+    else:
+        index, (train_root, val_root) = load_or_build_scene_index, roots
+    prototype = index(train_root, args.data_index_cache, refresh=refresh)
+    if roots is not None:
+        print(f"[startup] Preparing RPC crop footprints for {len(prototype)} indexed training scenes", flush=True)
     training = Stage4Sampler(prototype, data, seed, args.crops_per_scene, options["protocol"], options["render_side"],
                              single_source=single_source)
     validation = None
     if args.val_root or args.eval_only or args.camera_check:
-        records = source_index(args.val_root, args.data_index_cache, refresh=refresh) if args.val_root else prototype
+        records = index(val_root, args.data_index_cache, refresh=refresh) if val_root else prototype
+        if roots is not None:
+            print(f"[startup] Preparing RPC crop footprints for {len(records)} indexed validation scenes", flush=True)
         validation = Stage4Sampler(records, data, seed + 1_000_003, args.val_crops,
                                    options["protocol"], options["render_side"], limit=args.val_crops,
                                    single_source=single_source)
@@ -626,9 +634,10 @@ def _distributed_manifest(args, cfg):
 
     train_root = discover_root(args.data_root).resolve()
     val_root = discover_root(args.val_root).resolve() if args.val_root else None
+    print(f"[startup] Resolved training root {train_root}", flush=True)
     if val_root is not None and val_root == train_root:
         raise ValueError("use --all-scenes to train on the full root, or supply a distinct validation root")
-    train, validation = _samplers(args, cfg)
+    train, validation = _samplers(args, cfg, roots=(train_root, val_root))
     excluded = train.excluded_scenes
     if excluded:
         details = ", ".join(f"{item['scene']} ({item['usable_views']}/{item['required_views']})" for item in excluded)
@@ -647,11 +656,22 @@ def _distributed_manifest(args, cfg):
         "seed": train.seed, "views": train.config["views"], "protocol": train.protocol,
         "min_footprint_iou": train.config["min_footprint_iou"], "rpc_pixel_space": "crop",
     }
-    if args.dataset_fingerprint == "sha256":
-        manifest["source_sha256"] = {name: _file_digest(Path(name)) for name in sources}
-    else:
-        manifest["source_stat"] = {name: [stat.st_size, stat.st_mtime_ns]
-                                   for name, stat in ((name, Path(name).stat()) for name in sources)}
+    fingerprint = args.dataset_fingerprint or "stat"
+    print(f"[startup] Fingerprinting {len(sources)} input files ({fingerprint})", flush=True)
+    entries = {}
+    started = reported = time.monotonic()
+    for count, name in enumerate(sources, 1):
+        path = Path(name)
+        if fingerprint == "sha256":
+            entries[name] = _file_digest(path)
+        else:
+            stat = path.stat()
+            entries[name] = [stat.st_size, stat.st_mtime_ns]
+        now = time.monotonic()
+        if now - reported >= 10.:
+            print(f"[startup] Fingerprinted {count}/{len(sources)} input files ({now - started:.1f}s)", flush=True)
+            reported = now
+    manifest[f"source_{fingerprint}"] = entries
     return train, validation, manifest
 
 
