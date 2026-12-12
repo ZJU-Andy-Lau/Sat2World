@@ -228,6 +228,23 @@ def _finite_values(values):
             if isinstance(value, (int, float)) and math.isfinite(value)}
 
 
+@contextmanager
+def profile_phase(profile, name, device):
+    """Time a completed phase only during explicitly requested profiling updates."""
+    if profile is None:
+        yield
+        return
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        profile[name] = time.perf_counter() - start
+
+
 def _scene_report(cursor, sample, finite, loss, report, errors, cfg, input_wait):
     components, support, stats, _, extra = report
     meta = sample["metadata"]
@@ -243,6 +260,8 @@ def _scene_report(cursor, sample, finite, loss, report, errors, cfg, input_wait)
         "supports": dict(support), "errors": {} if unavailable else _finite_values(errors(cfg, stats, extra)),
         **{key: meta[key] for key in ("windows", "input_height_m", "view_pixel_shifts_px") if key in meta},
     }
+    if "compute_profile_seconds" in sample:
+        row["compute_profile_seconds"] = sample["compute_profile_seconds"]
     if "gaussians" in extra:
         render = extra["gaussians"]
         row.update(gaussians=_finite_values(render), target_view=meta["render_target_view_id"])
@@ -267,6 +286,10 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
     peaks = [peak for _, peak, _ in rows if peak is not None]
     runtime = {"seconds": elapsed, "gradient_norm": norm, "report_sync_seconds": report_sync_seconds,
                "max_input_wait_seconds": max(input_wait for _, _, input_wait in rows), **(extra_runtime or {})}
+    phase_maxima = {}
+    for row in active:
+        for phase, seconds in row.get("compute_profile_seconds", {}).items():
+            phase_maxima[phase] = max(seconds, phase_maxima.get(phase, 0.))
     runtime["elapsed_seconds"] = progress.get("elapsed_seconds", 0.)
     runtime["eta_seconds"] = runtime["elapsed_seconds"] * (crops * epochs - progress["cursor"]) / progress["cursor"]
     if peaks:
@@ -287,6 +310,8 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
     event = {"event": "update" if valid else "skipped", "step": progress["step"], "cursor": progress["cursor"],
              "epoch": epoch, "samples": len(active), "loss": loss, "errors": errors,
              "supports": dict(support), "learning_rates": rates, **runtime, **gaussian_metrics}
+    if phase_maxima:
+        event["compute_profile_max_seconds"] = phase_maxima
     records = [*active, event]
 
     if valid:
@@ -332,7 +357,8 @@ def _rank0_report(rows, valid, norm, rates, progress, crops, epochs, elapsed, mo
 def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progress, stop,
                       *, objective, to_device, errors, checkpoint, record, precision, scaler,
                       workers=0, monitor=None, validation=None, control_group=None,
-                      clip_gradients=None, render_preview=None, validation_interval=None, record_many=None):
+                      clip_gradients=None, render_preview=None, validation_interval=None, record_many=None,
+                      profile_updates=0):
     options = cfg["train"]
     crops, epochs, world = len(sampler), options["max_epochs"], get_world_size()
     stage4 = cfg.get("stage4")
@@ -349,6 +375,7 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
     elapsed_before = progress.get("elapsed_seconds", 0.)
     previous_report_end = None
     previous_io = {}
+    profiled = 0
 
     def save():
         states = _gather_primary(capture_rng_state(device), control_group)
@@ -396,14 +423,19 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                     preview = bool(monitor and active and (first_preview or cross_preview))
                     if stage4 is not None:
                         sample["metadata"]["cursor"] = cursor
-                    inputs, labels = ({}, []) if "crop_failure" in sample else to_device(sample, device)
+                    profile = None
+                    if profiled < profile_updates:
+                        profile = sample["compute_profile_seconds"] = {}
+                    with profile_phase(profile, "transfer", device):
+                        inputs, labels = ({}, []) if "crop_failure" in sample else to_device(sample, device)
                     generator = torch.Generator().manual_seed(cfg["seed"] + 25007 + cursor)
                     sync = ddp.no_sync() if world > 1 and micro < rounds - 1 else nullcontext()
                     with sync:
-                        with amp_context(device, precision):
+                        with profile_phase(profile, "forward", device), amp_context(device, precision):
                             loss = ddp(inputs, labels, sample, generator, preview, progress["step"])
-                        scaled = torch.nan_to_num(loss, nan=0., posinf=0., neginf=0.) * (world / count if active else 0.)
-                        scaler.scale(scaled).backward()
+                        with profile_phase(profile, "backward_ddp", device):
+                            scaled = torch.nan_to_num(loss, nan=0., posinf=0., neginf=0.) * (world / count if active else 0.)
+                            scaler.scale(scaled).backward()
                     if active:
                         finite = bool(torch.isfinite(loss.detach()))
                         invalid |= not finite
@@ -427,6 +459,8 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                                 progress["preview_epoch"] = epoch
                                 if show_cross:
                                     progress["cross_preview_epoch"] = epoch
+                if profiled < profile_updates:
+                    profiled += 1
                 scaler.unscale_(optimizer)
                 if stage4 is not None:
                     observed = torch.tensor(local_usable, device=device)

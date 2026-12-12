@@ -102,6 +102,22 @@ export MAX_JOBS=2
 
 执行原训练命令并保留原 `--work-dir` 和 `--auto-resume`。启动日志会先显示 `Preparing gsplat CUDA extension on rank 0`，随后显示 `gsplat CUDA extension ready`。首次 JIT 仍需要可用的 CUDA 工具链。若单次编译仍失败，用 Ninja 输出中第一条具体的编译器错误排查。
 
+## 训练吞吐诊断
+
+在原训练命令上追加 `--profile-updates 12`，记录启动或续训后的前 12 次更新尝试。每个场景的分段用时写入 `events.jsonl` 的 `compute_profile_seconds`，每个更新记录各段最大值 `compute_profile_max_seconds`。常规更新还记录 `wall_seconds`、`max_input_wait_seconds`、`report_sync_seconds` 以及上一轮的保存耗时。对比第一轮之后的墙钟时间，避免把首批预览和断点保存算进普通更新。
+
+- `transfer` 是本批模型输入与监督的设备传输耗时。CPU 样本等待单独记录。
+- `forward` 包括几何前向、几何损失、512 RPC 表面构造、融合及单源渲染。局部计时包含在该总耗时内，各项的跨卡最大值可能来自不同 rank。
+- `backward_ddp` 同时包含反向计算和 DDP 梯度同步。用各 rank 的明细可以查看是否有慢 rank。
+- 计时时会主动同步 CUDA。用该模式定位瓶颈，测正式吞吐时关闭它。阶段四 TensorBoard 继续使用原有的五项标量和图像。
+
+两个运行时开关都可以用相同的断点和样本序列做对照。
+
+- `--disable-activation-checkpointing` 保留 Ω 和射线注意力的前向激活，减少反向重算。按单卡峰值显存评估是否开启。
+- `--gpu-render-coverage` 将基于干净 RPC 的固定覆盖掩码放到该 rank 的 GPU，保留 FP64 与原有效像素判定。CPU 预取有明显等待时优先试验。
+
+两个开关兼容同配置的现有 `last.pt`。比较两种执行策略时使用独立目录中的相同断点，以保证样本和更新位置一致。阶段四仍按配置联合训练几何，并保留 512 全密度、融合和单源渲染监督。
+
 ## 本地验收范围
 
 - 两进程 CPU/Gloo 对阶段四 DDP 更新做数值验证，包括梯度累积、尾批补位、部分裁块失效和全组空裁块。与串行使用同样有效场景的更新结果逐项比较通过。原阶段三的信号中断、模型和优化器精确恢复测试也继续通过。

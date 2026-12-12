@@ -19,6 +19,7 @@ class Stage4Sampler(EpochENUSampler):
         if single_source and protocol != "heldout":
             raise ValueError("single-source rendering requires a held-out target view")
         self.single_source = single_source
+        self.defer_coverage = False
         super().__init__(scenes, config, seed, 0, crops_per_scene=crops_per_scene, defer_footprints=defer_footprints)
         if limit is not None:
             self.count = min(self.count, limit)
@@ -48,6 +49,7 @@ class Stage4Sampler(EpochENUSampler):
         sampler.ground_height_quantile = state["ground_height_quantile"]
         sampler.protocol, sampler.render_side = state["protocol"], state["render_side"]
         sampler.single_source, sampler.excluded_scenes = state["single_source"], state["excluded_scenes"]
+        sampler.defer_coverage = False
         index = state["index"]
         sampler.scenes = []
         for scene in _manifest_dict_to_scenes(index["root"], index):
@@ -86,13 +88,12 @@ class Stage4Sampler(EpochENUSampler):
             [items[i] for i in selected] for items in (views, windows, cameras, reports)
         )
         base = super()._assemble_crop(scene, frame, crop_views, crop_windows, crop_cameras, crop_reports, slot, rng)
-        coverage, per_source = _coverage(
-            cameras[index], source_cameras, self.render_side, self.config["fit"]["up_range_m"],
-            source_masks=base["inputs"]["image_masks"] if self.single_source else None,
-        )
-        supervision["coverage"] = coverage
-        if per_source is not None:
-            supervision["source_coverage"] = per_source
+        source_masks = base["inputs"]["image_masks"] if self.single_source else None
+        if self.defer_coverage:
+            supervision["coverage_sources"] = (source_cameras, source_masks)
+        else:
+            supervision.update(render_coverage(cameras[index], source_cameras, self.render_side,
+                                               self.config["fit"]["up_range_m"], source_masks))
         base["render_target"] = supervision
         base["metadata"]["render_target_view_id"] = target_id
         base["metadata"]["render_target_window"] = windows[index]
@@ -100,10 +101,18 @@ class Stage4Sampler(EpochENUSampler):
         return base
 
 
+def render_coverage(target, sources, side, up_range, source_masks):
+    coverage, per_source = _coverage(target, sources, side, up_range, source_masks=source_masks)
+    masks = {"coverage": coverage}
+    if per_source is not None:
+        masks["source_coverage"] = per_source
+    return masks
+
+
 def _coverage(target, sources, side, up_range, *, source_masks=None):
     """Fixed coverage from camera footprints, independent of the predicted field and alpha."""
-    pixels = dense_pixel_grid(side, continuous=True)
-    support = torch.ones(len(pixels), dtype=torch.bool)
+    pixels = dense_pixel_grid(side, device=target.full_to_crop.device, continuous=True)
+    support = torch.ones(len(pixels), dtype=torch.bool, device=pixels.device)
     per_source = None if source_masks is None else support.expand(len(sources), -1).clone()
     for up in (up_range[0] * .5, 0., up_range[1] * .5):
         world, visible, _ = target.unproject_at_up(pixels, pixels.new_tensor(up))

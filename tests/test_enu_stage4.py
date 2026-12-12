@@ -198,6 +198,21 @@ class Stage4Test(unittest.TestCase):
         self.assertTrue(bool(single[1, :, 4:].all()))
         self.assertFalse(bool((single[0] & single[1]).any()))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for rendering coverage")
+    def test_cuda_render_coverage_matches_cpu(self):
+        target = CropCamera(linear_rpc(0., 0.), torch.eye(3, dtype=torch.float64))
+        sources = [CropCamera(linear_rpc(shift, 0.), target.full_to_crop) for shift in (-.10, .10)]
+        masks = torch.ones(2, SIZE, SIZE, dtype=torch.bool)
+        masks[0, :, SIZE // 2:] = False
+        masks[1, :, :SIZE // 2] = False
+        cpu = _coverage(target, sources, 256, (-100., 100.), source_masks=masks)
+        gpu = _coverage(target.to("cuda"), [camera.to("cuda") for camera in sources],
+                        256, (-100., 100.), source_masks=masks.cuda())
+        for expected, actual in zip(cpu, gpu, strict=True):
+            self.assertTrue(bool(expected.any()))
+            self.assertTrue(bool((~expected).any()))
+            torch.testing.assert_close(actual.cpu(), expected)
+
     def test_cross_view_objective_selects_one_source_and_supervises_fixed_support(self):
         prediction = torch.full((3, 8, 8), .25, requires_grad=True)
         target = torch.ones(3, 8, 8)

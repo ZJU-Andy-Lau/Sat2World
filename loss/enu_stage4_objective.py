@@ -5,6 +5,8 @@ import hashlib
 import torch
 from torch.nn import functional as F
 
+from dataset.enu_stage4_dataset import render_coverage
+from engine.enu_ddp import profile_phase
 from loss.common import ssim_map
 from loss.enu_stage3_objective import stage3_objective
 from render.enu_gaussians import UnusableRender, fit_render_camera, render_gaussians
@@ -55,7 +57,7 @@ def single_source_objective(model, inputs, surface, sample, camera, options, *, 
     target = sample["render_target"]
     masks = target["source_coverage"]
     side = options["render_side"]
-    supported = masks & _target_support(target["mask"], side)
+    supported = masks & _target_support(target["mask"].to(masks.device), side)
     eligible = (supported.float().mean(dim=(1, 2)) >= options["min_support"]).nonzero().flatten()
     if not len(eligible):
         raise UnusableRender("no source with sufficient fixed target support")
@@ -135,7 +137,10 @@ def target_height_metrics(image, target, sample, support, data):
 def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=False, baseline=False, train=True,
                      generator=None, diagnostics=None):
     options = cfg["stage4"]
-    encoded, affine, surface = model.prepare_surface(inputs, sample["geometry"]["cameras"])
+    device = inputs["images"].device
+    profile = sample.get("compute_profile_seconds")
+    with profile_phase(profile, "geometry_forward", device):
+        encoded, affine, surface = model.prepare_surface(inputs, sample["geometry"]["cameras"])
     total = None
     with torch.no_grad(), torch.autocast(inputs["images"].device.type, enabled=False):
         metrics = geometry_metrics(surface, sample, record_support=not train and options.get("selection") is not None)
@@ -143,7 +148,8 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
     if optimize_geometry or diagnostics is not None:
         if generator is None and train:
             generator = torch.Generator().manual_seed(cfg["seed"] + sample["metadata"]["cursor"])
-        with torch.set_grad_enabled(torch.is_grad_enabled() and optimize_geometry):
+        with (profile_phase(profile, "geometry_loss", device),
+              torch.set_grad_enabled(torch.is_grad_enabled() and optimize_geometry)):
             geometry = stage3_objective(
                 model.geometry, inputs, labels, sample["geometry"], cfg, generator=generator,
                 export=preview and diagnostics is not None, encoded=encoded, update=update,
@@ -163,13 +169,25 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
         up_range = cfg["data"]["fit"]["up_range_m"]
         camera = fit_render_camera(observed, correction, up_range, options["projection"],
                                    p95_px=options["fit_p95_px"], max_px=options["fit_max_px"])
+        supervision = sample["render_target"]
+        if "coverage_sources" in supervision:
+            source_cameras, source_masks = supervision["coverage_sources"]
+            with (profile_phase(profile, "gpu_coverage", device), torch.no_grad(),
+                  torch.autocast(device.type, enabled=False)):
+                coverage = render_coverage(
+                    supervision["camera"].to(device), [source.to(device) for source in source_cameras],
+                    options["render_side"], up_range, None if source_masks is None else source_masks.to(device),
+                )
+            sample = {**sample, "render_target": {**supervision, **coverage}}
         similarity = sample["geometry"].get("enu_similarity")
         appearance_stats = {}
-        gaussian_surface = model.gaussian_surface(inputs, surface, options)
-        field, scale_ref = model.predict_field(inputs, gaussian_surface, sources, options, similarity=similarity,
-                                              learned=not baseline, appearance_stats=appearance_stats)
-        image = render_gaussians(field, camera, options["render_side"], packed=options["packed"],
-                                 with_surface=preview or not train)
+        with profile_phase(profile, "gaussian_surface", device):
+            gaussian_surface = model.gaussian_surface(inputs, surface, options)
+        with profile_phase(profile, "fused_render", device):
+            field, scale_ref = model.predict_field(inputs, gaussian_surface, sources, options, similarity=similarity,
+                                                  learned=not baseline, appearance_stats=appearance_stats)
+            image = render_gaussians(field, camera, options["render_side"], packed=options["packed"],
+                                     with_surface=preview or not train)
         with torch.autocast(inputs["images"].device.type, enabled=False):
             photo, render_metrics, target, support = photo_objective(
                 image, rgb, mask, sample["render_target"]["coverage"], field["scales"], scale_ref, options,
@@ -190,9 +208,10 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
     cross_weight = options.get("cross_view_render_weight", 0.)
     if cross_weight:
         try:
-            cross_loss, cross_metrics, cross_view = single_source_objective(
-                model, inputs, gaussian_surface, sample, camera, options, baseline=baseline, preview=preview,
-            )
+            with profile_phase(profile, "cross_view_render", device):
+                cross_loss, cross_metrics, cross_view = single_source_objective(
+                    model, inputs, gaussian_surface, sample, camera, options, baseline=baseline, preview=preview,
+                )
             metrics.update(cross_metrics)
             photo = photo + cross_weight * cross_loss
         except UnusableRender as error:

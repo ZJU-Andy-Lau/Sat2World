@@ -73,6 +73,12 @@ def parse_args():
     parser.add_argument("--crops-per-scene", type=int, default=2)
     parser.add_argument("--val-crops", type=int, default=6)
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--profile-updates", type=int, default=0,
+                        help="Record synchronized phase times in events.jsonl for the first N updates")
+    parser.add_argument("--gpu-render-coverage", action="store_true",
+                        help="Compute fixed rendering masks on CUDA instead of in the CPU data pipeline")
+    parser.add_argument("--disable-activation-checkpointing", action="store_true",
+                        help="Keep Omega and ray attention activations in memory during training")
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--max-updates", type=int)
     parser.add_argument("--camera-check", action="store_true")
@@ -82,6 +88,12 @@ def parse_args():
     args = parser.parse_args()
     if args.workers < 0 or min(args.crops_per_scene, args.val_crops) < 1:
         parser.error("worker and crop counts are invalid")
+    if args.profile_updates < 0:
+        parser.error("--profile-updates must be nonnegative")
+    if (args.profile_updates or args.gpu_render_coverage or args.disable_activation_checkpointing) and (
+        args.eval_only or args.camera_check or args.preflight_only
+    ):
+        parser.error("profiling and performance options require training")
     if any(value is not None and value <= 0 for value in (args.epochs, args.max_updates, args.accumulate_steps)):
         parser.error("epochs, maximum updates and accumulation steps must be positive")
     if args.all_scenes and (args.val_root or args.eval_only or args.camera_check):
@@ -901,9 +913,17 @@ def _distributed_main(args, cfg, stack):
         primary(evaluate_only)
         return
 
+    sampler.defer_coverage = args.gpu_render_coverage
+    if args.disable_activation_checkpointing:
+        model.geometry.omega.use_checkpoint = False
+        model.geometry.ray_attention.activation_checkpointing = False
+    performance = {"gpu_render_coverage": args.gpu_render_coverage,
+                   "activation_checkpointing": model.geometry.omega.use_checkpoint,
+                   "profile_updates": args.profile_updates}
     primary(persist_data)
     primary(lambda: atomic_json(work / "environment.json", {**provenance, **immutable, "distributed": execution,
-                         "device": torch.cuda.get_device_name(device), "gsplat": version("gsplat"), "cuda": torch.version.cuda}))
+                         "performance": performance, "device": torch.cuda.get_device_name(device),
+                         "gsplat": version("gsplat"), "cuda": torch.version.cuda}))
     optimizer, geo_parameters, gaussian_parameters = stage4_optimizer(model, cfg)
     train_cfg = cfg["train"]
     planned = train_cfg["max_epochs"] * math.ceil(len(sampler) / (get_world_size() * train_cfg["accumulate_steps"]))
@@ -1018,7 +1038,8 @@ def _distributed_main(args, cfg, stack):
                       checkpoint=checkpoint, record=record, precision=precision, scaler=scaler, workers=args.workers,
                       monitor=writer, validation=validation_pass if validation is not None else None,
                       control_group=control, clip_gradients=clip, render_preview=preview,
-                      validation_interval=options["eval_interval"], record_many=record_many)
+                      validation_interval=options["eval_interval"], record_many=record_many,
+                      profile_updates=args.profile_updates)
 
 
 @elastic_record
@@ -1033,6 +1054,7 @@ def main():
         cfg["train"]["max_epochs"] = args.epochs
     cfg["stage4"].update(source_views=args.source_views, crops_per_scene=args.crops_per_scene, val_crops=args.val_crops)
     distributed = (args.distributed or int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.precision != "auto"
+                   or args.profile_updates or args.gpu_render_coverage or args.disable_activation_checkpointing
                    or args.all_scenes or args.accumulate_steps or args.preflight_only or args.dataset_fingerprint
                    or args.prepared_data or args.reuse_data_manifest)
     try:
