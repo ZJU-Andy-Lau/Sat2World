@@ -20,7 +20,7 @@ import yaml
 from torch.distributed.elastic.multiprocessing.errors import record as elastic_record
 
 from dataset.enu_stage4_dataset import Stage4Sampler
-from dataset.io import load_or_build_scene_index
+from dataset.io import load_or_build_scene_index, read_cached_scene_index
 from dataset.phase1_dataset import UnusableCrop, discover_root
 from engine.checkpoint import restore_rng_state
 from engine.distributed import get_world_size, init_distributed, is_main_process, seed_everything
@@ -61,6 +61,8 @@ def parse_args():
     parser.add_argument("--preflight-only", action="store_true", help="Build the full stage-four data manifest and exit")
     parser.add_argument("--prepared-data", type=Path,
                         help="With --preflight-only, save a prepared dataset. During training, reuse that fixed snapshot.")
+    parser.add_argument("--reuse-data-manifest", type=Path,
+                        help="Reuse a completed stage-four data_manifest.json and its TIFF index for unchanged data")
     parser.add_argument("--mode", choices=("frozen", "joint", "shared"))
     parser.add_argument("--protocol", choices=("heldout", "same_group"))
     parser.add_argument("--projection", choices=("pinhole", "affine", "rpc"))
@@ -84,6 +86,8 @@ def parse_args():
         parser.error("epochs, maximum updates and accumulation steps must be positive")
     if args.all_scenes and (args.val_root or args.eval_only or args.camera_check):
         parser.error("--all-scenes disables validation; omit it when evaluating or using --val-root")
+    if args.reuse_data_manifest and (not args.all_scenes or args.prepared_data or args.refresh_data_index):
+        parser.error("--reuse-data-manifest requires --all-scenes and an existing index")
     if args.prepared_data and args.refresh_data_index and not args.preflight_only:
         parser.error("rebuild --prepared-data with --preflight-only before training on a refreshed index")
     if args.max_gaussians is not None and args.max_gaussians < 5:
@@ -172,8 +176,8 @@ def _identity(samplers):
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
 
 
-def _samplers(args, cfg, *, roots=None):
-    options, seed = cfg["stage4"], cfg["seed"]
+def _sampler_data_config(args, cfg):
+    options = cfg["stage4"]
     data = enu_data_config(cfg)
     if options["protocol"] == "heldout":
         data["views"] = [4, 5]
@@ -182,6 +186,12 @@ def _samplers(args, cfg, *, roots=None):
             raise ValueError("five sources plus a target require --protocol heldout")
         data["views"] = args.source_views + 1
     data["merge_val_into_train"] = False
+    return data
+
+
+def _samplers(args, cfg, *, roots=None):
+    options, seed = cfg["stage4"], cfg["seed"]
+    data = _sampler_data_config(args, cfg)
     single_source = options.get("cross_view_render_weight", 0.) > 0
     refresh = getattr(args, "refresh_data_index", False)
     if roots is None:
@@ -680,7 +690,46 @@ def _distributed_manifest(args, cfg):
     return train, validation, manifest
 
 
+def _reuse_stage4_data(args, cfg, path):
+    root = Path(args.data_root).expanduser().resolve(strict=True)
+    data = _sampler_data_config(args, cfg)
+    options = cfg["stage4"]
+    print(f"[startup][data-manifest] loading {path}", flush=True)
+    with path.open(encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    ids = manifest.get("train_scene_ids", [])
+    excluded = manifest.get("excluded_train_scenes", [])
+    expected = {
+        "train_root": str(root), "val_root": None, "validation_enabled": False, "validation_crops": 0,
+        "val_scene_ids": [], "seed": cfg["seed"], "views": data["views"], "protocol": options["protocol"],
+        "min_footprint_iou": data["min_footprint_iou"], "rpc_pixel_space": "crop",
+        "train_crops_per_epoch": len(ids) * args.crops_per_scene,
+    }
+    fingerprint = args.dataset_fingerprint or "stat"
+    source_entries = manifest.get(f"source_{fingerprint}")
+    if not ids or not isinstance(source_entries, dict) or any(manifest.get(k) != v for k, v in expected.items()):
+        raise ValueError(f"{path} must be a stage-four all-scenes data_manifest.json for the same dataset and sampling options")
+    index = {scene.scene_id: scene for scene in read_cached_scene_index(root, args.data_index_cache)}
+    if (len(set(ids)) != len(ids) or set(ids) & {item["scene"] for item in excluded}
+            or set(index) != set(ids) | {item["scene"] for item in excluded}):
+        raise ValueError(f"The scene IDs in {path} do not match the cached TIFF index")
+    scenes = [index[scene_id] for scene_id in ids]
+    sources = {name for scene in scenes for view in scene.views
+               for name in (view.image_path, view.height_path, view.rpc_path)}
+    if sources != source_entries.keys():
+        raise ValueError(f"The source paths in {path} do not match the cached TIFF index")
+    train = Stage4Sampler(scenes, data, cfg["seed"], args.crops_per_scene, options["protocol"], options["render_side"],
+                          single_source=options.get("cross_view_render_weight", 0.) > 0, defer_footprints=True)
+    train.excluded_scenes = excluded
+    print(f"[startup][data-manifest] reused {len(scenes)} scenes, {len(train)} crops per epoch; "
+          "RPC footprints will be prepared on first use", flush=True)
+    return train, None, manifest
+
+
 def _stage4_data(args, cfg):
+    previous_manifest = getattr(args, "reuse_data_manifest", None)
+    if previous_manifest is not None:
+        return _reuse_stage4_data(args, cfg, previous_manifest)
     path = args.prepared_data
     if path is None:
         return _distributed_manifest(args, cfg)
@@ -992,7 +1041,7 @@ def main():
     cfg["stage4"].update(source_views=args.source_views, crops_per_scene=args.crops_per_scene, val_crops=args.val_crops)
     distributed = (args.distributed or int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.precision != "auto"
                    or args.all_scenes or args.accumulate_steps or args.preflight_only or args.dataset_fingerprint
-                   or args.prepared_data)
+                   or args.prepared_data or args.reuse_data_manifest)
     try:
         if distributed:
             with ExitStack() as stack:

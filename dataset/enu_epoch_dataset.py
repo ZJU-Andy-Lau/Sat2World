@@ -183,8 +183,18 @@ def _window_at_anchor(view, anchor, offset_rc=(0, 0)):
     return top, left, SIZE, SIZE
 
 
+def _prepare_epoch_scene(scene, low, high):
+    views = _candidate_views(scene)
+    if len(views) >= low:
+        height, regions = _center_regions(views)
+        views = tuple(view for view in views if view.view_id in regions)
+        if len(views) >= low:
+            return (scene, views, height, regions, range(low, min(high, len(views)) + 1)), len(views)
+    return None, len(views)
+
+
 class EpochENUSampler:
-    def __init__(self, scenes, config, seed, count, *, crops_per_scene=None):
+    def __init__(self, scenes, config, seed, count, *, crops_per_scene=None, defer_footprints=False):
         self.config = config
         self.seed = seed
         self.ground_height_quantile = config.get("ground_height_quantile", DEFAULT_GROUND_HEIGHT_QUANTILE)
@@ -193,18 +203,30 @@ class EpochENUSampler:
         self.scenes = []
         self.excluded_scenes = []
         for scene in scenes:
-            views = _candidate_views(scene)
-            if len(views) >= low:
-                height, regions = _center_regions(views)
-                views = tuple(view for view in views if view.view_id in regions)
-                if len(views) >= low:
-                    self.scenes.append((scene, views, height, regions, range(low, min(high, len(views))+1)))
-                    continue
-            self.excluded_scenes.append({"scene": scene.scene_id, "usable_views": len(views),
-                                         "required_views": low})
+            if defer_footprints:
+                self.scenes.append((scene, None, None, None, None))
+                continue
+            prepared, usable = _prepare_epoch_scene(scene, low, high)
+            if prepared is not None:
+                self.scenes.append(prepared)
+            else:
+                self.excluded_scenes.append({"scene": scene.scene_id, "usable_views": usable, "required_views": low})
         if not self.scenes:
             raise ValueError(f"no scene has {low} usable views for epoch sampling")
         self.count = len(self.scenes) * crops_per_scene if crops_per_scene is not None else count
+
+    def _scene_at(self, index):
+        entry = self.scenes[index]
+        if entry[1] is not None:
+            return entry
+        scene = entry[0]
+        sizes = self.config["views"]
+        low, high = (sizes, sizes) if isinstance(sizes, int) else sizes
+        prepared, usable = _prepare_epoch_scene(scene, low, high)
+        if prepared is None:
+            raise UnusableCrop(f"scene {scene.scene_id} in the reused manifest only has {usable}/{low} usable views")
+        self.scenes[index] = prepared
+        return prepared
 
     def _assemble_crop(self, scene, frame, views, windows, cameras, reports, slot, rng):
         return _crop_sample(scene, frame, views, windows, cameras, reports, slot, self.config)
@@ -228,7 +250,7 @@ class EpochENUSampler:
     def _sample_crop(self, epoch, slot, *, retry=0):
         # Rotate extra slots when the training budget does not divide by the number of merged scenes.
         offset = epoch*self.count if self.config.get("merge_val_into_train") else 0
-        scene, candidates, height, regions, sizes = self.scenes[(slot+offset) % len(self.scenes)]
+        scene, candidates, height, regions, sizes = self._scene_at((slot+offset) % len(self.scenes))
         entropy = [self.seed, 0xE001, epoch, scene.scene_id, slot]
         if retry:
             entropy.append(retry)

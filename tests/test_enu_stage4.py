@@ -1,3 +1,4 @@
+import json
 import math
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from shapely.geometry import box
 import torch
 
 from dataset.enu_stage4_dataset import Stage4Sampler, _coverage
-from dataset.io import SceneRecord, ViewRecord
+from dataset.io import SceneRecord, ViewRecord, _scene_index_path, _scenes_to_manifest_dict
 from engine.stage4_selection import select_render_checkpoint
 from geometry.enu_rpc import CropCamera
 from geometry.phase1_geometry import GRID, SIZE
@@ -52,6 +53,47 @@ class Stage4Test(unittest.TestCase):
                 self.assertEqual(vars(restored), vars(sampler))
                 args.crops_per_scene += 1
                 with self.assertRaisesRegex(ValueError, "different data inputs or sampler options"):
+                    _stage4_data(args, cfg)
+
+    def test_reuse_run_manifest_skips_stats_and_defers_unchanged_footprints(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = (Path(folder) / "data").resolve()
+            root.mkdir()
+            config = {"views": [4, 5], "min_footprint_iou": .8, "merge_val_into_train": False}
+            cfg = {"seed": 42, "data": config, "stage4": {"protocol": "heldout", "render_side": 512}}
+            paths = [str(root / name) for name in ("rgb", "dsm", "rpc")]
+            scenes = [SceneRecord(17, [ViewRecord(17, i, *paths, (512, 512)) for i in range(5)]),
+                      SceneRecord(23, [ViewRecord(23, 1, *paths, (512, 512))])]
+            excluded = [{"scene": 23, "required_views": 4, "usable_views": 1}]
+            manifest = {"train_root": str(root), "train_crops_per_epoch": 2, "train_scene_ids": [17],
+                        "val_root": None, "validation_crops": 0, "val_scene_ids": [], "validation_enabled": False,
+                        "source_stat": {p: [12, 45] for p in paths}, "excluded_train_scenes": excluded,
+                        "seed": 42, "views": [4, 5], "protocol": "heldout", "min_footprint_iou": .8,
+                        "rpc_pixel_space": "crop"}
+            args = SimpleNamespace(reuse_data_manifest=Path(folder) / "data_manifest.json",
+                                   data_root=str(root), data_index_cache=Path(folder), source_views=None,
+                                   dataset_fingerprint=None, crops_per_scene=2)
+            args.reuse_data_manifest.write_text(json.dumps(manifest))
+            index = _scenes_to_manifest_dict(root, scenes)
+            index["index_stamps"] = {}
+            _scene_index_path(root, args.data_index_cache).write_text(json.dumps(index))
+            regions = {i: box(i, 0, i + 2, 3) for i in range(4)}
+            with (patch("dataset.io._scene_index_stamps", side_effect=AssertionError("unexpected path stat sweep")),
+                  patch("scripts.stage4_3dgs._distributed_manifest", side_effect=AssertionError("unexpected fingerprinting")),
+                  patch("dataset.enu_epoch_dataset._center_regions", return_value=(12., regions)) as footprint):
+                sampler, val, installed = _stage4_data(args, cfg)
+                footprint.assert_not_called()
+                self.assertEqual(installed, manifest)
+                self.assertEqual(sampler.excluded_scenes, excluded)
+                self.assertIsNone(val)
+                self.assertEqual(len(sampler), 2)
+                first = sampler._scene_at(0)
+                self.assertIs(sampler._scene_at(0), first)
+                footprint.assert_called_once()
+                eager = Stage4Sampler(scenes, config, 42, 2, "heldout", 512)
+                self.assertEqual(first, eager.scenes[0])
+                args.crops_per_scene = 3
+                with self.assertRaisesRegex(ValueError, "same dataset and sampling options"):
                     _stage4_data(args, cfg)
 
     def test_raw_raster_index_is_rejected_without_rebuilding_or_overwriting_it(self):

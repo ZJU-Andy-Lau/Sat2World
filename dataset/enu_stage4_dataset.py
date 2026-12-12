@@ -11,14 +11,15 @@ from geometry.phase1_geometry import SIZE
 
 
 class Stage4Sampler(EpochENUSampler):
-    def __init__(self, scenes, config, seed, crops_per_scene, protocol, side, *, limit=None, single_source=False):
+    def __init__(self, scenes, config, seed, crops_per_scene, protocol, side, *, limit=None, single_source=False,
+                 defer_footprints=False):
         if protocol not in ("same_group", "heldout"):
             raise ValueError(f"unknown rendering protocol {protocol}")
         self.protocol, self.render_side = protocol, side
         if single_source and protocol != "heldout":
             raise ValueError("single-source rendering requires a held-out target view")
         self.single_source = single_source
-        super().__init__(scenes, config, seed, 0, crops_per_scene=crops_per_scene)
+        super().__init__(scenes, config, seed, 0, crops_per_scene=crops_per_scene, defer_footprints=defer_footprints)
         if limit is not None:
             self.count = min(self.count, limit)
 

@@ -342,13 +342,27 @@ def _read_valid_scene_index(root, path, *, previous=None):
     return None, revision
 
 
+def _scene_index_path(root, cache_dir):
+    return Path(cache_dir).expanduser() / f"{sha256(os.fsencode(root)).hexdigest()}.json"
+
+
+def read_cached_scene_index(root, cache_dir) -> list[SceneRecord]:
+    """Read only a previously built index for a dataset explicitly assumed unchanged."""
+    path = _scene_index_path(root, cache_dir)
+    with path.open(encoding="utf-8") as stream:
+        payload = json.load(stream)
+    if payload.get("root") != str(root) or "index_stamps" not in payload:
+        raise ValueError(f"{path} does not contain an online raster index for {root}")
+    return _manifest_dict_to_scenes(root, payload)
+
+
 def load_or_build_scene_index(root_dir, cache_dir, *, refresh=False) -> list[SceneRecord]:
     """Read the online ENU raster index locally. The trainer owns any rank broadcast."""
     import fcntl
 
     root = Path(root_dir).expanduser().resolve(strict=True)
     cache = Path(cache_dir).expanduser()
-    path = cache / f"{sha256(os.fsencode(root)).hexdigest()}.json"
+    path = _scene_index_path(root, cache)
     print(f"[startup][data-index] lookup {path} for {root}", flush=True)
     revision = None
     if not refresh:

@@ -45,6 +45,18 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 
 可从本机使用 SSH 将服务器 6010 端口转发到本地，然后访问 `http://127.0.0.1:6010`。
 
+## 从已有阶段四运行快速启动
+
+同一份固定数据已经在另一节点成功开始阶段四全量训练时，可以在新节点的原启动命令加入：
+
+```bash
+--reuse-data-manifest ./work_dirs/stage4_jax_512_full_from_stage3_ddp/data_manifest.json
+```
+
+参数指向旧运行目录的 `data_manifest.json`。保留 `--all-scenes`、相同数据根和裁块数量，以及原有的 TIFF 索引目录。启动时只读取两份现成 JSON，核对路径与场景清单，复用已记录的文件指纹。各 rank 在自己首次用到场景时计算 RPC 裁块可用范围，并在进程内缓存。预检在此流程中是可选的。
+
+`--reuse-data-manifest` 适用于源文件保持不变的情况。若换数据或修改源文件，重新走常规启动或完整预检。续训时，仍由 checkpoint 核对完整训练清单与原运行配置。跨卡数初始化继续使用新的运行目录。
+
 ## 慢 NAS 上一次预检，多次启动
 
 对于固定的训练数据，先用普通 Python 执行一次预检，将 TIFF 索引、合格场景、RPC 裁块可用范围和源文件指纹写入完整快照。直接运行预检可以在作业开始前完成耗时 I/O，避免其他 rank 在 Gloo 中等待。
