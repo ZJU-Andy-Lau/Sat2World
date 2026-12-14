@@ -55,7 +55,8 @@ def parse_args():
     parser.add_argument("--distributed", action="store_true", help="Use the scene-level trainer, including on one GPU")
     parser.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
     parser.add_argument("--all-scenes", action="store_true", help="Train on all eligible scenes without validation")
-    parser.add_argument("--accumulate-steps", type=int, help="Microsteps per optimizer update on each rank")
+    parser.add_argument("--batch-size", type=int, default=1, help="Maximum number of scenes per forward on each GPU")
+    parser.add_argument("--accumulate-steps", type=int, help="Forward groups per optimizer update on each GPU")
     parser.add_argument("--refresh-data-index", action="store_true")
     parser.add_argument("--dataset-fingerprint", choices=("stat", "sha256"))
     parser.add_argument("--preflight-only", action="store_true", help="Build the full stage-four data manifest and exit")
@@ -95,10 +96,13 @@ def parse_args():
         parser.error("worker and crop counts are invalid")
     if args.profile_updates < 0:
         parser.error("--profile-updates must be nonnegative")
-    if (args.profile_updates or args.gpu_render_coverage or args.guided_crops or args.disable_activation_checkpointing) and (
+    if (args.batch_size != 1 or args.profile_updates or args.gpu_render_coverage or args.guided_crops
+        or args.disable_activation_checkpointing) and (
         args.eval_only or args.camera_check or args.preflight_only
     ):
         parser.error("profiling and performance options require training")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be positive")
     if any(value is not None and value <= 0 for value in (args.epochs, args.max_updates, args.accumulate_steps)):
         parser.error("epochs, maximum updates and accumulation steps must be positive")
     if args.all_scenes and (args.val_root or args.eval_only or args.camera_check):
@@ -866,7 +870,8 @@ def _distributed_main(args, cfg, stack):
     torch.set_num_threads(min(4, torch.get_num_threads()))
     seed_everything(cfg["seed"])
     options, work = cfg["stage4"], args.work_dir
-    cfg["train"]["accumulate_steps"] = args.accumulate_steps or 1
+    # Checkpoints store scenes per rank per optimizer update, as in the original one-scene forward.
+    cfg["train"]["accumulate_steps"] = args.batch_size * (args.accumulate_steps or 1)
     cfg["train"]["checkpoint_interval"] = options["checkpoint_interval"]
     options["all_scenes"] = args.all_scenes
     if not args.val_root and not args.eval_only and not args.camera_check:
@@ -969,7 +974,10 @@ def _distributed_main(args, cfg, stack):
     if args.disable_activation_checkpointing:
         model.geometry.omega.use_checkpoint = False
         model.geometry.ray_attention.activation_checkpointing = False
-    performance = {"workers": args.workers, "gpu_render_coverage": args.gpu_render_coverage,
+    if is_main_process() and args.batch_size > 1:
+        print(f"[startup] Up to {args.batch_size} scenes per forward per GPU, "
+              f"{cfg['train']['accumulate_steps']} scenes per update per GPU", flush=True)
+    performance = {"batch_size": args.batch_size, "workers": args.workers, "gpu_render_coverage": args.gpu_render_coverage,
                    "activation_checkpointing": model.geometry.omega.use_checkpoint,
                    "profile_updates": args.profile_updates}
     primary(persist_data)
@@ -1094,7 +1102,7 @@ def _distributed_main(args, cfg, stack):
                       monitor=writer, validation=validation_pass if validation is not None else None,
                       control_group=control, clip_gradients=clip, render_preview=preview,
                       validation_interval=options["eval_interval"], record_many=record_many,
-                      profile_updates=args.profile_updates)
+                      profile_updates=args.profile_updates, batch_size=args.batch_size)
 
 
 @elastic_record
@@ -1112,7 +1120,8 @@ def main():
         cfg["stage4"]["guided_crops"] = True
     distributed = (args.distributed or int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.precision != "auto"
                    or args.profile_updates or args.gpu_render_coverage or args.disable_activation_checkpointing
-                   or args.all_scenes or args.accumulate_steps or args.preflight_only or args.dataset_fingerprint
+                   or args.batch_size > 1 or args.all_scenes or args.accumulate_steps or args.preflight_only
+                   or args.dataset_fingerprint
                    or args.prepared_data or args.reuse_data_manifest)
     try:
         if distributed:

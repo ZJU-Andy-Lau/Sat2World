@@ -135,12 +135,12 @@ def target_height_metrics(image, target, sample, support, data):
 
 
 def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=False, baseline=False, train=True,
-                     generator=None, diagnostics=None):
+                     generator=None, diagnostics=None, prepared=None):
     options = cfg["stage4"]
     device = inputs["images"].device
     profile = sample.get("compute_profile_seconds")
     with profile_phase(profile, "geometry_forward", device):
-        encoded, affine, surface = model.prepare_surface(inputs, sample["geometry"]["cameras"])
+        encoded, affine, surface = model.prepare_surface(inputs, sample["geometry"]["cameras"], prepared=prepared)
     total = None
     with torch.no_grad(), torch.autocast(inputs["images"].device.type, enabled=False):
         metrics = geometry_metrics(surface, sample, record_support=not train and options.get("selection") is not None)
@@ -232,7 +232,7 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
     return total, metrics, artifact
 
 
-def distributed_stage4_objective(model, inputs, labels, sample, cfg, *, generator, export, update):
+def distributed_stage4_objective(model, inputs, labels, sample, cfg, *, generator, export, update, prepared=None):
     """Adapt the stage-four objective to the existing scene-level DDP trainer."""
     if "crop_failure" in sample:
         loss, metrics, artifact = None, {"render_valid": 0., "render_failure": sample["crop_failure"]}, None
@@ -240,7 +240,7 @@ def distributed_stage4_objective(model, inputs, labels, sample, cfg, *, generato
     else:
         diagnostics = {}
         loss, metrics, artifact = stage4_objective(model, inputs, labels, sample, cfg, update=update, preview=export,
-                                                   generator=generator, diagnostics=diagnostics)
+                                                   generator=generator, diagnostics=diagnostics, prepared=prepared)
     if "geometry" in diagnostics:
         _, components, support, stats, examples, extra = diagnostics["geometry"]
     else:

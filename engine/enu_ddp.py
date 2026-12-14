@@ -157,15 +157,49 @@ class ObjectiveForward(torch.nn.Module):
         super().__init__()
         self.model, self.objective, self.cfg = model, objective, cfg
 
-    def forward(self, inputs, labels, sample, generator, export, update):
+    def forward(self, inputs=None, labels=None, sample=None, generator=None, export=False, update=0, *, scenes=None):
+        if scenes is not None:
+            return self._forward_scenes(scenes, update)
+        return self._forward_scene(inputs, labels, sample, generator, export, update)
+
+    def _forward_scene(self, inputs, labels, sample, generator, export, update, *, prepared=None):
         self.profile = sample.get("compute_profile_seconds")
         device = next(self.model.parameters()).device if self.profile is not None else None
+        batch = {} if prepared is None else {"prepared": prepared}
         with profile_phase(self.profile, "objective_forward", device):
             loss, components, supports, stats, examples, extra = self.objective(
-                self.model, inputs, labels, sample, self.cfg, generator=generator, export=export, update=update,
+                self.model, inputs, labels, sample, self.cfg, generator=generator, export=export, update=update, **batch,
             )
         self.report = ({key: value.detach() for key, value in components.items()}, supports, stats, examples, extra)
         return loss
+
+    def _forward_scenes(self, scenes, update):
+        groups = {}
+        encoder_sizes = [0] * len(scenes)
+        for index, (inputs, _, _, _, _, active) in enumerate(scenes):
+            if active and inputs:
+                groups.setdefault(inputs["images"].shape[1], []).append(index)
+                encoder_sizes[index] = 1
+        prepared = {}
+        for indices in groups.values():
+            if len(indices) < 2:
+                continue
+            first, _, sample, *_ = scenes[indices[0]]
+            with profile_phase(sample.get("compute_profile_seconds"), "batched_encoder", first["images"].device):
+                merged = {key: torch.cat([scenes[i][0][key] for i in indices]) if torch.is_tensor(value) else value
+                          for key, value in first.items()}
+                prepared.update(zip(indices, self.model.encode_surfaces(merged), strict=True))
+            for i in indices:
+                encoder_sizes[i] = len(indices)
+        losses, reports = [], []
+        preview_done = False
+        for i, (inputs, labels, sample, generator, export, active) in enumerate(scenes):
+            losses.append(self._forward_scene(inputs, labels, sample, generator, export and not preview_done,
+                                              update, prepared=prepared.pop(i, None)))
+            reports.append((self.report, self.profile, encoder_sizes[i]))
+            preview_done |= active and self.report[-1].get("render_preview") is not None
+        self.batch_reports = reports
+        return torch.stack(losses)
 
 
 def _wrap(forward, device):
@@ -261,7 +295,7 @@ def _scene_report(cursor, sample, finite, loss, report, errors, cfg, input_wait)
             {"total": float(loss.detach()), **{key: float(value) for key, value in components.items()}}
         ),
         "supports": dict(support), "errors": {} if unavailable else _finite_values(errors(cfg, stats, extra)),
-        **{key: meta[key] for key in ("windows", "input_height_m", "view_pixel_shifts_px") if key in meta},
+        **{key: meta[key] for key in ("windows", "input_height_m", "view_pixel_shifts_px", "encoder_batch_size") if key in meta},
     }
     if "compute_profile_seconds" in sample:
         row["compute_profile_seconds"] = sample["compute_profile_seconds"]
@@ -361,7 +395,7 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                       *, objective, to_device, errors, checkpoint, record, precision, scaler,
                       workers=0, monitor=None, validation=None, control_group=None,
                       clip_gradients=None, render_preview=None, validation_interval=None, record_many=None,
-                      profile_updates=0):
+                      profile_updates=0, batch_size=1):
     options = cfg["train"]
     crops, epochs, world = len(sampler), options["max_epochs"], get_world_size()
     stage4 = cfg.get("stage4")
@@ -411,60 +445,87 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                 rates = {group["name"]: group["lr"] for group in optimizer.param_groups}
                 optimizer.zero_grad(set_to_none=True)
                 ddp.train()
-                for micro in range(rounds):
-                    rank_offset = micro * world + get_rank()
-                    active = rank_offset < count
-                    cursor = base + min(rank_offset, count - 1)
-                    input_start = time.perf_counter()
-                    sample = next(data)
-                    sample_wait = time.perf_counter() - input_start
-                    input_wait += sample_wait
-                    first_preview = (position == 0 and micro == 0 if stage4 is None
-                                     else progress.get("preview_epoch") != epoch)
-                    cross_preview = (stage4 is not None and stage4.get("cross_view_render_weight", 0.) > 0
-                                     and progress.get("cross_preview_epoch") != epoch)
-                    preview = bool(monitor and active and (first_preview or cross_preview))
-                    if stage4 is not None:
-                        sample["metadata"]["cursor"] = cursor
-                    profile = None
-                    if profiled < profile_updates:
-                        profile = sample["compute_profile_seconds"] = {}
-                    with profile_phase(profile, "transfer", device):
-                        inputs, labels = ({}, []) if "crop_failure" in sample else to_device(sample, device)
-                    generator = torch.Generator().manual_seed(cfg["seed"] + 25007 + cursor)
-                    sync = ddp.no_sync() if world > 1 and micro < rounds - 1 else nullcontext()
-                    with sync:
-                        with profile_phase(profile, "forward", device), amp_context(device, precision):
-                            loss = ddp(inputs, labels, sample, generator, preview, progress["step"])
-                        if profile is not None:
-                            # CUDA DDP copies nonempty dictionaries while moving inputs.
-                            profile.update(forward.profile)
-                        with profile_phase(profile, "backward_ddp", device):
-                            scaled = torch.nan_to_num(loss, nan=0., posinf=0., neginf=0.) * (world / count if active else 0.)
-                            scaler.scale(scaled).backward()
-                    if active:
-                        finite = bool(torch.isfinite(loss.detach()))
-                        invalid |= not finite
-                        _, supports, _, examples, extra = forward.report
-                        local_usable += not extra.get("no_loss", False)
-                        local_support += supports.get("coarse", 0)
+                for start_micro in range(0, rounds, batch_size):
+                    end_micro = min(start_micro + batch_size, rounds)
+                    scenes, rows = [], []
+                    for micro in range(start_micro, end_micro):
+                        rank_offset = micro * world + get_rank()
+                        active = rank_offset < count
+                        cursor = base + min(rank_offset, count - 1)
+                        input_start = time.perf_counter()
+                        sample = next(data)
+                        sample_wait = time.perf_counter() - input_start
+                        input_wait += sample_wait
+                        first_preview = (position == 0 and micro == 0 if stage4 is None
+                                         else progress.get("preview_epoch") != epoch)
+                        cross_preview = (stage4 is not None and stage4.get("cross_view_render_weight", 0.) > 0
+                                         and progress.get("cross_preview_epoch") != epoch)
+                        preview = bool(monitor and active and (first_preview or cross_preview))
                         if stage4 is not None:
-                            local_support += supports.get("render_rgb", 0)
-                            local_renders += bool(supports.get("render_rgb"))
-                        reports.append(_scene_report(cursor, sample, finite, loss, forward.report, errors, cfg,
-                                                     sample_wait))
-                        if preview and finite and (stage4 is None or extra.get("render_preview") is not None):
-                            if first_preview:
-                                monitor.preview(sample, examples, epoch + 1, cursor + 1)
-                                if "export" in extra:
-                                    monitor.geometry_preview(sample, extra["export"], "train/geometry", cursor + 1)
-                            if render_preview is not None:
-                                artifact = extra["render_preview"]
-                                show_cross = cross_preview and "cross_view" in artifact
-                                render_preview(monitor, artifact, cursor + 1, fused=first_preview, cross=show_cross)
-                                progress["preview_epoch"] = epoch
-                                if show_cross:
-                                    progress["cross_preview_epoch"] = epoch
+                            sample["metadata"]["cursor"] = cursor
+                        profile = None
+                        if profiled < profile_updates:
+                            profile = sample["compute_profile_seconds"] = {}
+                        with profile_phase(profile, "transfer", device):
+                            inputs, labels = ({}, []) if "crop_failure" in sample else to_device(sample, device)
+                        generator = torch.Generator().manual_seed(cfg["seed"] + 25007 + cursor)
+                        scenes.append((inputs, labels, sample, generator, preview, active))
+                        rows.append((cursor, sample_wait, first_preview, cross_preview, profile))
+                    batch_profile = rows[0][-1]
+                    sync = ddp.no_sync() if world > 1 and end_micro < rounds else nullcontext()
+                    with sync:
+                        with profile_phase(batch_profile, "forward", device), amp_context(device, precision):
+                            if len(scenes) == 1:
+                                inputs, labels, sample, generator, preview, _ = scenes[0]
+                                losses = (ddp(inputs, labels, sample, generator, preview, progress["step"]),)
+                                results = [(forward.report, forward.profile, int(bool(inputs)))]
+                            else:
+                                losses = ddp(update=progress["step"], scenes=scenes)
+                                results = forward.batch_reports
+                                forward.batch_reports = None
+                        for (_, observed, _), row in zip(results, rows, strict=True):
+                            profile = row[-1]
+                            if profile is not None:
+                                # CUDA DDP can copy the profiling dict as part of routing arguments.
+                                profile.update(observed)
+                        with profile_phase(batch_profile, "backward_ddp", device):
+                            if len(scenes) == 1:
+                                scaled = torch.nan_to_num(losses[0], nan=0., posinf=0., neginf=0.)
+                                scaled = scaled * (world / count if scenes[0][-1] else 0.)
+                            else:
+                                weights = losses.new_tensor([world / count if scene[-1] else 0. for scene in scenes])
+                                scaled = (torch.nan_to_num(losses, nan=0., posinf=0., neginf=0.) * weights).sum()
+                            scaler.scale(scaled).backward()
+                    for scene, row, loss, result in zip(scenes, rows, losses, results, strict=True):
+                        _, _, sample, _, preview, active = scene
+                        cursor, sample_wait, first_preview, cross_preview, _ = row
+                        report, _, encoder_size = result
+                        if stage4 is not None:
+                            sample["metadata"]["encoder_batch_size"] = encoder_size
+                        if active:
+                            finite = bool(torch.isfinite(loss.detach()))
+                            invalid |= not finite
+                            _, supports, _, examples, extra = report
+                            local_usable += not extra.get("no_loss", False)
+                            local_support += supports.get("coarse", 0)
+                            if stage4 is not None:
+                                local_support += supports.get("render_rgb", 0)
+                                local_renders += bool(supports.get("render_rgb"))
+                            reports.append(_scene_report(cursor, sample, finite, loss, report, errors, cfg,
+                                                         sample_wait))
+                            if preview and finite and (stage4 is None or extra.get("render_preview") is not None):
+                                if first_preview:
+                                    monitor.preview(sample, examples, epoch + 1, cursor + 1)
+                                    if "export" in extra:
+                                        monitor.geometry_preview(sample, extra["export"], "train/geometry", cursor + 1)
+                                if render_preview is not None:
+                                    artifact = extra["render_preview"]
+                                    show_cross = cross_preview and "cross_view" in artifact
+                                    render_preview(monitor, artifact, cursor + 1, fused=first_preview, cross=show_cross)
+                                    progress["preview_epoch"] = epoch
+                                    if show_cross:
+                                        progress["cross_preview_epoch"] = epoch
+                    forward.report = None
                 if profiled < profile_updates:
                     profiled += 1
                 scaler.unscale_(optimizer)

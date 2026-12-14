@@ -104,7 +104,7 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
         return (up, offset, features) if return_features else (up, offset)
 
     def reconstruct(self, inputs, cameras, *, encoded=None, affine_prediction=None, return_rpc_surface=False,
-                    return_features=False):
+                    return_features=False, decoded=None):
         """Return dense points and masks from observed cameras and image features."""
         if inputs["images"].shape[0] != 1 or len(cameras) != inputs["images"].shape[1]:
             raise ValueError("reconstruct expects one scene and one observed camera per view")
@@ -113,7 +113,8 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
         if affine_prediction is None:
             affine_prediction = self.predict_affines(encoded[3][0], return_raw_reference=True)
         corrections = pixel_affine(affine_prediction[0]).detach()
-        decoded = self.decode_surface(encoded[2], encoded[1], ray_inputs=inputs, return_features=return_features)
+        if decoded is None:
+            decoded = self.decode_surface(encoded[2], encoded[1], ray_inputs=inputs, return_features=return_features)
         up, offset = decoded[:2]
         surface = self.project_dense_surface(inputs, cameras, up, offset, corrections,
                                              return_rpc_surface=return_rpc_surface)

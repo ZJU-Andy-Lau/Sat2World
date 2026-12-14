@@ -137,7 +137,12 @@ class _Stage4Scenes(_Scenes):
         return sample
 
 
-def _stage4_worker(rank, location):
+class _Stage4Model(_Model):
+    def encode_surfaces(self, inputs):
+        return (self.main * inputs["images"][:, 0] / 5).unbind()
+
+
+def _stage4_worker(rank, location, batch_size=1):
     root = Path(location)
     dist.init_process_group("gloo", init_method=f"file://{root/'gs_rendezvous'}", rank=rank, world_size=2)
     torch.set_num_threads(1)
@@ -145,7 +150,7 @@ def _stage4_worker(rank, location):
     cfg = {"seed": 33, "training_stage": "geometry",
            "train": {"max_epochs": 2, "accumulate_steps": 2, "gradient_clip": 100., "checkpoint_interval": 1},
            "stage4": {"max_consecutive_render_failures": 3}}
-    model = _Model()
+    model = _Stage4Model()
     optimizer = torch.optim.SGD([{"name": "head", "params": model.parameters()}], lr=.08)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1 / (1 + .1 * step))
     progress, validation_steps, previews = {"step": 0, "cursor": 0}, [], []
@@ -161,19 +166,26 @@ def _stage4_worker(rank, location):
         def flush(self):
             pass
 
-    def synthetic(model, inputs, labels, sample, cfg, *, update, preview, generator, diagnostics):
+    def synthetic(model, inputs, labels, sample, cfg, *, update, preview, generator, diagnostics, prepared=None):
         diagnostics["render_support"] = 512
-        if "compute_profile_seconds" in sample:
+        if sample is not None and "compute_profile_seconds" in sample:
             sample["compute_profile_seconds"]["geometry_forward"] = .125
         index = sample["metadata"]["cursor"]
-        return _loss(model, index, .25), {"render_valid": 1., "gaussians": 1048576, "psnr": 19+index,
+        loss = _loss(model, index, .25)
+        if prepared is not None:
+            loss = (prepared - .25).square()
+            if index % 4 < 2:
+                loss = loss + (model.optional - (index + 2) / 10).square()
+        return loss, {"render_valid": 1., "gaussians": 1048576, "psnr": 19+index,
                                          "render_loss": .1, "cross_view_psnr": 17.}, {} if preview else None
 
     wrap = enu_ddp._wrap
 
     def copy_profile(forward, args):
+        if not args:
+            return None
         inputs, labels, sample, *remaining = args
-        if "compute_profile_seconds" in sample:
+        if sample is not None and "compute_profile_seconds" in sample:
             sample = {**sample, "compute_profile_seconds": dict(sample["compute_profile_seconds"])}
         return inputs, labels, sample, *remaining
 
@@ -187,7 +199,8 @@ def _stage4_worker(rank, location):
               patch.object(enu_ddp, "_wrap", wrap_with_copied_input)):
             train_distributed(
                 model, _Stage4Scenes(), optimizer, scheduler, cfg, device, progress, 4,
-                objective=distributed_stage4_objective, to_device=lambda sample, device: ({}, []),
+                objective=distributed_stage4_objective, batch_size=batch_size,
+                to_device=lambda sample, device: ({"images": torch.full((1, 3), float(sample["cursor"] + 1))}, []),
                 errors=lambda *args: {}, checkpoint=lambda states: None,
                 record=lambda event: append_event(log, event, console=False), precision="fp32",
                 scaler=grad_scaler("fp32"), workers=1, monitor=Monitor() if rank == 0 else None,
@@ -205,33 +218,39 @@ def _stage4_worker(rank, location):
 
 class DistributedENUTest(unittest.TestCase):
     def test_stage_four_mixed_crops_reduce_correctly_with_tail_and_validation(self):
-        with tempfile.TemporaryDirectory() as directory:
-            mp.spawn(_stage4_worker, nprocs=2, args=(directory,), join=True)
-            root = Path(directory)
-            reference = _Model()
-            optimizer = torch.optim.SGD(reference.parameters(), lr=.08)
-            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1 / (1 + .1 * step))
-            for start, stop in ((0, 4), (4, 7), (7, 11), (11, 14)):
-                eligible = [i for i in range(start, stop) if i not in _EMPTY_CROPS]
-                if eligible:
-                    optimizer.zero_grad(set_to_none=True)
-                    (sum(_loss(reference, i, .25) for i in eligible) / len(eligible)).backward()
-                    optimizer.step()
-                    scheduler.step()
-            torch.testing.assert_close(torch.load(root / "gs.pt", weights_only=True), reference.state_dict())
-            records = [json.loads(line) for line in (root / "gs.jsonl").read_text().splitlines()]
-            self.assertEqual([r["cursor"] for r in records if r["event"] == "batch"], list(range(1, 15)))
-            self.assertEqual([r["cursor"] for r in records if r["event"] == "skipped"], [11])
-            self.assertEqual(sum(r.get("status") == "no_loss" for r in records), len(_EMPTY_CROPS))
-            self.assertEqual([r["gaussians"]["render_valid"] for r in records if r["event"] == "update"],
-                             [.75, 1/3, 1/3])
-            timed = [r for r in records if "compute_profile_max_seconds" in r]
-            self.assertEqual([r["step"] for r in timed], [1, 2])
-            for row in timed:
-                profile = row["compute_profile_max_seconds"]
-                self.assertEqual(profile["geometry_forward"], .125)
-                self.assertIn("objective_forward", profile)
-                self.assertIn("backward_ddp", profile)
+        for batch_size in (1, 2):
+            with self.subTest(batch_size=batch_size), tempfile.TemporaryDirectory() as directory:
+                self._check_stage_four_updates(directory, batch_size)
+
+    def _check_stage_four_updates(self, directory, batch_size):
+        mp.spawn(_stage4_worker, nprocs=2, args=(directory, batch_size), join=True)
+        root = Path(directory)
+        reference = _Model()
+        optimizer = torch.optim.SGD(reference.parameters(), lr=.08)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1 / (1 + .1 * step))
+        for start, stop in ((0, 4), (4, 7), (7, 11), (11, 14)):
+            eligible = [i for i in range(start, stop) if i not in _EMPTY_CROPS]
+            if eligible:
+                optimizer.zero_grad(set_to_none=True)
+                (sum(_loss(reference, i, .25) for i in eligible) / len(eligible)).backward()
+                optimizer.step()
+                scheduler.step()
+        torch.testing.assert_close(torch.load(root / "gs.pt", weights_only=True), reference.state_dict())
+        records = [json.loads(line) for line in (root / "gs.jsonl").read_text().splitlines()]
+        self.assertEqual([r["cursor"] for r in records if r["event"] == "batch"], list(range(1, 15)))
+        self.assertEqual([r["cursor"] for r in records if r["event"] == "skipped"], [11])
+        if batch_size == 2:
+            self.assertEqual([r["cursor"] for r in records if r.get("encoder_batch_size") == 2], [1, 3])
+        self.assertEqual(sum(r.get("status") == "no_loss" for r in records), len(_EMPTY_CROPS))
+        self.assertEqual([r["gaussians"]["render_valid"] for r in records if r["event"] == "update"],
+                         [.75, 1/3, 1/3])
+        timed = [r for r in records if "compute_profile_max_seconds" in r]
+        self.assertEqual([r["step"] for r in timed], [1, 2])
+        for row in timed:
+            profile = row["compute_profile_max_seconds"]
+            self.assertEqual(profile["geometry_forward"], .125)
+            self.assertIn("objective_forward", profile)
+            self.assertIn("backward_ddp", profile)
 
     def test_bad_config_is_reported_before_any_distributed_initialization(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:

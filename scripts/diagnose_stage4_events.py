@@ -117,7 +117,7 @@ def emit_update(kind, item):
             if rank not in by_rank or score > by_rank[rank][0]:
                 by_rank[rank] = (score, batch)
         detail["ranks"] = [
-            {**pick(batch, ("rank", "scene", "cursor", "input_wait_seconds", "compute_profile_seconds")),
+            {**pick(batch, ("rank", "scene", "cursor", "input_wait_seconds", "encoder_batch_size", "compute_profile_seconds")),
              "views": len(batch.get("views", []))}
             for _, batch in by_rank.values()
         ]
@@ -144,7 +144,7 @@ def main():
     run = {
         **pick(environment, ("device", "torch", "cuda", "gsplat")),
         **pick(environment.get("distributed", {}), ("world_size", "precision")),
-        **pick(environment.get("performance", {}), ("workers", "gpu_render_coverage", "activation_checkpointing", "profile_updates")),
+        **pick(environment.get("performance", {}), ("batch_size", "workers", "gpu_render_coverage", "activation_checkpointing", "profile_updates")),
         **pick(config.get("train", {}), ("accumulate_steps", "max_epochs", "checkpoint_interval")),
         **{name: config["stage4"][name]
            for name in ("mode", "render_side", "prediction_side", "max_gaussians", "crops_per_scene", "guided_crops")

@@ -140,6 +140,14 @@ python -m scripts.profile_stage4_data "$RUN" --cursor 52 65 --repeats 2 --guided
 
 对照 `total_seconds`、参考 DSM 读取次数、`footprint_projection` 调用数、实际 IoU 和下界。`crop_search` 表示最终使用的搜索策略。`footprint_projection` 单独计时后，`overlap_check` 只含其余独占时间。第一次回放还包含当前进程首次读取场景 RPC 的开销。端到端吞吐用 `python scripts/diagnose_stage4_events.py "$RUN" --last 50` 的 `wall_crops_per_second` 和 `max_input_wait_seconds` 评估。新运行的环境文件会记录实际 worker 数。
 
+## 每卡场景批量前向
+
+阶段四可设置 `--batch-size`。它定义每张卡在一次前向中最多处理的独立场景数，默认是 1。同视图数的场景在 Ω 编码与稠密神经解码时共享 batch 维。不同视图数各自成组。每个场景继续使用自己的 ENU、相机、高斯预算、投影和渲染监督。批末样本不足时按实际数量处理。
+
+每次更新的计划样本数为每卡 `batch-size × accumulate-steps`，再乘卡数。已有单卡 `--accumulate-steps 8` 的阶段四任务，可以带 `--auto-resume --batch-size 2 --accumulate-steps 4` 续训。断点检查使用乘积，保留原来的样本游标和调度器更新频率。相同样本的批量 CUDA 算子可能产生小幅数值差异。
+
+`environment.json` 记录请求的 `batch_size`，每条场景事件里的 `encoder_batch_size` 记录实际共享编码的场景数。混合视图数、无效裁块或 epoch 尾批可能使实际值下降。比较批量训练时，使用相同断点、worker 数和每次更新的样本数，并观察每秒场景数和单卡峰值显存。
+
 ## 本地验收范围
 
 - 两进程 CPU/Gloo 对阶段四 DDP 更新做数值验证，包括梯度累积、尾批补位、部分裁块失效和全组空裁块。与串行使用同样有效场景的更新结果逐项比较通过。原阶段三的信号中断、模型和优化器精确恢复测试也继续通过。

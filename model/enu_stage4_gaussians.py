@@ -160,15 +160,31 @@ class ENUGaussianModel(nn.Module):
                 state[name] = module.state_dict()
         return state
 
-    def prepare_surface(self, inputs, cameras):
+    def encode_surfaces(self, inputs):
+        """Batch the shared image encoder and dense neural decoder before RPC projection."""
         with torch.set_grad_enabled(torch.is_grad_enabled() and self.mode != "frozen"):
             encoded = self.geometry.encode(inputs, return_local=self.local_decoder is not None)
+            decoded = self.geometry.decode_surface(encoded[2], encoded[1], ray_inputs=inputs,
+                                                   return_features=self.multiview_decoder is None)
+        batch, views = inputs["images"].shape[:2]
+        decoded = tuple(value.unflatten(0, (batch, views)) for value in decoded)
+        return [(tuple(value[i:i + 1] for value in encoded), tuple(value[i] for value in decoded))
+                for i in range(batch)]
+
+    def prepare_surface(self, inputs, cameras, *, prepared=None):
+        with torch.set_grad_enabled(torch.is_grad_enabled() and self.mode != "frozen"):
+            if prepared is None:
+                encoded = self.geometry.encode(inputs, return_local=self.local_decoder is not None)
+                decoded = None
+            else:
+                encoded, decoded = prepared
             local = encoded[4].detach().flatten(0, 1) if self.local_decoder is not None else None
             encoded = encoded[:4]
             affine = self.geometry.predict_affines(encoded[3][0], return_raw_reference=True)
             multiview = self.multiview_decoder is not None
             surface = self.geometry.reconstruct(inputs, cameras, encoded=encoded, affine_prediction=affine,
-                                                return_rpc_surface=True, return_features=not multiview)
+                                                return_rpc_surface=True, return_features=not multiview,
+                                                decoded=decoded)
             if multiview:
                 surface["multiview_tokens"] = encoded[2][0]
             if local is not None:
