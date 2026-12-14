@@ -84,10 +84,16 @@ def single_source_objective(model, inputs, surface, sample, camera, options, *, 
     return loss, scores, artifact
 
 
-def geometry_metrics(surface, sample, *, record_support=False):
+def geometry_metrics(surface, sample, *, record_support=False, training_metrics=False):
+    from geometry.enu_bundle import affine_displacements
+
     geometry = sample["geometry"]
     truth = geometry["dense"]["enu_m"].to(surface["points"])
-    valid = geometry["dense"]["valid"].to(surface["valid"]) & surface["valid"]
+    truth_valid = geometry["dense"]["valid"].to(surface["valid"])
+    valid = truth_valid & surface["valid"]
+    if training_metrics:
+        truth_valid = truth_valid & truth.isfinite().all(-1)
+        valid = truth_valid & surface["valid"]
     support = {}
     if record_support:
         support["geometry_mask_sha256"] = hashlib.sha256(valid.cpu().contiguous().numpy().tobytes()).hexdigest()
@@ -95,15 +101,30 @@ def geometry_metrics(surface, sample, *, record_support=False):
     similarity = geometry.get("enu_similarity")
     if similarity is not None:
         delta = similarity.inverse_delta(delta)
-    if not len(delta):
-        return {"geometry_valid": 0., **support}
-    from geometry.enu_bundle import affine_displacements
-
+    metrics = {"geometry_valid": float(valid.float().mean()) if len(delta) else 0., **support}
+    if len(delta):
+        metrics.update(xy_error_m=float(delta[:, :2].norm(dim=-1).mean()),
+                       point_error_m=float(delta.norm(dim=-1).mean()),
+                       height_error_m=float(delta[:, 2].abs().mean()))
     target = geometry["target_affines"].to(surface["correction"])
-    affine = (affine_displacements(surface["correction"]) - affine_displacements(target)).norm(dim=-1).mean()
-    return {"height_error_m": float(delta[:, 2].abs().mean()), "xy_error_m": float(delta[:, :2].norm(dim=-1).mean()),
-            "point_error_m": float(delta.norm(dim=-1).mean()), "affine_error_px": float(affine),
-            "geometry_valid": float(valid.float().mean()), **support}
+    corrections = surface["correction"]
+    if training_metrics:
+        # Keep the logging definitions of the full stage-three objective.
+        height = surface["up"] - truth[..., 2]
+        height_valid = truth_valid & surface["image_valid"] & height.isfinite()
+        height = height[height_valid]
+        if len(height):
+            metrics["height_error_m"] = float(height.abs().mean() / (similarity.scale if similarity else 1.))
+        target, corrections = target[1:], corrections[1:]
+    elif not len(delta):
+        return metrics
+    if len(target):
+        truth_shift = affine_displacements(target)
+        error = (affine_displacements(corrections) - truth_shift).norm(dim=-1).mean()
+        metrics["affine_error_px"] = float(error)
+        if training_metrics:
+            metrics["affine_identity_px"] = float(truth_shift.norm(dim=-1).mean())
+    return metrics
 
 
 @torch.no_grad()
@@ -135,7 +156,7 @@ def target_height_metrics(image, target, sample, support, data):
 
 
 def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=False, baseline=False, train=True,
-                     generator=None, diagnostics=None, prepared=None):
+                     generator=None, diagnostics=None, prepared=None, full_geometry_diagnostics=True):
     options = cfg["stage4"]
     device = inputs["images"].device
     profile = sample.get("compute_profile_seconds")
@@ -143,9 +164,10 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
         encoded, affine, surface = model.prepare_surface(inputs, sample["geometry"]["cameras"], prepared=prepared)
     total = None
     with torch.no_grad(), torch.autocast(inputs["images"].device.type, enabled=False):
-        metrics = geometry_metrics(surface, sample, record_support=not train and options.get("selection") is not None)
+        metrics = geometry_metrics(surface, sample, training_metrics=train and not full_geometry_diagnostics,
+                                   record_support=not train and options.get("selection") is not None)
     optimize_geometry = train and model.mode != "frozen"
-    if optimize_geometry or diagnostics is not None:
+    if optimize_geometry or (diagnostics is not None and full_geometry_diagnostics):
         if generator is None and train:
             generator = torch.Generator().manual_seed(cfg["seed"] + sample["metadata"]["cursor"])
         with (profile_phase(profile, "geometry_loss", device),
@@ -232,15 +254,19 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
     return total, metrics, artifact
 
 
-def distributed_stage4_objective(model, inputs, labels, sample, cfg, *, generator, export, update, prepared=None):
+def distributed_stage4_objective(model, inputs, labels, sample, cfg, *, generator, export, update, prepared=None, frozen_diagnostics_every=1):
     """Adapt the stage-four objective to the existing scene-level DDP trainer."""
     if "crop_failure" in sample:
         loss, metrics, artifact = None, {"render_valid": 0., "render_failure": sample["crop_failure"]}, None
         diagnostics = {}
     else:
         diagnostics = {}
+        full = (export or frozen_diagnostics_every == 1 or
+                (frozen_diagnostics_every > 0 and sample["metadata"]["cursor"] % frozen_diagnostics_every == 0))
+        diagnostic_options = {} if full else {"full_geometry_diagnostics": False}
         loss, metrics, artifact = stage4_objective(model, inputs, labels, sample, cfg, update=update, preview=export,
-                                                   generator=generator, diagnostics=diagnostics, prepared=prepared)
+                                                   generator=generator, diagnostics=diagnostics, prepared=prepared,
+                                                   **diagnostic_options)
     if "geometry" in diagnostics:
         _, components, support, stats, examples, extra = diagnostics["geometry"]
     else:

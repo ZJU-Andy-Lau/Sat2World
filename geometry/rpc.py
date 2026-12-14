@@ -1,5 +1,4 @@
 import numpy as np
-import os
 import torch
 
 try:
@@ -57,17 +56,13 @@ class RPCModelParameterTorch:
         """
         Read direct RPC from file and calculate inverse RPC if absent.
         """
-        if os.path.exists(filepath) is False:
-            self.log("Error#001: cann't find " + filepath + " in the file system!")
+        try:
+            with open(filepath, 'r') as f:
+                all_the_text = f.read().splitlines()
+        except FileNotFoundError:
+            self.log(f"Error#001: cannot find {filepath} in the file system!")
             return
-
-        with open(filepath, 'r') as f:
-            all_the_text = f.read().splitlines()
-            rfm_line = -1
-            for line, text in enumerate(all_the_text):
-                if "RFM_CORRECTION_PARAMETERS" in text:
-                    rfm_line = line
-                    break
+        rfm_line = next((i for i, line in enumerate(all_the_text) if "RFM_CORRECTION_PARAMETERS" in line), -1)
 
         data = [np.float64(text.split()[1]) for text in (all_the_text[:rfm_line - 1] if rfm_line > 0 else all_the_text)]
         data = torch.from_numpy(np.array(data, dtype=np.float64)).to(torch.double)

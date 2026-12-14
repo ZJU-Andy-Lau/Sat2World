@@ -144,7 +144,8 @@ def main():
     run = {
         **pick(environment, ("device", "torch", "cuda", "gsplat")),
         **pick(environment.get("distributed", {}), ("world_size", "precision")),
-        **pick(environment.get("performance", {}), ("batch_size", "workers", "gpu_render_coverage", "activation_checkpointing", "profile_updates")),
+        **pick(environment.get("performance", {}), ("batch_size", "workers", "gpu_render_coverage", "activation_checkpointing", "profile_updates",
+            "loader_backend", "prefetch_crops", "worker_threads", "frozen_diagnostics_every", "local_data_root")),
         **pick(config.get("train", {}), ("accumulate_steps", "max_epochs", "checkpoint_interval")),
         **{name: config["stage4"][name]
            for name in ("mode", "render_side", "prediction_side", "max_gaussians", "crops_per_scene", "guided_crops")

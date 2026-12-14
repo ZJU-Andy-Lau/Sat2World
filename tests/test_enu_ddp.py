@@ -33,6 +33,14 @@ class _Scenes:
         return {"cursor": cursor, "metadata": {"scene": slot, "crop_index": slot, "view_ids": [1, 2, 3]}}
 
 
+class _ProcessCrops(_Scenes):
+    def training_sample(self, epoch, slot, cursor, *, paired):
+        sample = super().training_sample(epoch, slot, cursor, paired=paired)
+        value = torch.arange(12, dtype=torch.float64).view(3, 4)[:, ::2] + cursor
+        sample.update(value=value, mask=value > 5, worker=os.getpid())
+        return sample
+
+
 class _Model(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -251,6 +259,19 @@ class DistributedENUTest(unittest.TestCase):
             self.assertEqual(profile["geometry_forward"], .125)
             self.assertIn("objective_forward", profile)
             self.assertIn("backward_ddp", profile)
+
+    def test_process_prefetch_preserves_cursor_order_and_tensor_values(self):
+        samples = enu_ddp.SceneSamples(_ProcessCrops(), 17, False)
+        cursors = [9, 3, 3, 0, 16]
+        with enu_ddp._scene_loader(samples, cursors, 2, prefetch=4, backend="process") as ready:
+            actual = list(ready)
+        self.assertEqual([row["cursor"] for row in actual], cursors)
+        for row, cursor in zip(actual, cursors):
+            expected = samples[cursor]
+            self.assertNotEqual(row["worker"], os.getpid())
+            self.assertEqual(row["metadata"], expected["metadata"])
+            torch.testing.assert_close(row["value"], expected["value"], rtol=0, atol=0)
+            torch.testing.assert_close(row["mask"], expected["mask"])
 
     def test_bad_config_is_reported_before_any_distributed_initialization(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:

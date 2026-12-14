@@ -1,13 +1,16 @@
 """Scene-level DDP updates and recovery for the online ENU training stages."""
 
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
+import io
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
+import pickle
 import signal
 import tempfile
 import time
@@ -121,29 +124,53 @@ class SceneSamples:
         return self.sampler.training_sample(epoch, self._order(epoch)[index], cursor, paired=self.paired)
 
 
+def _init_crop_worker(samples, cpu_threads):
+    global _worker_samples
+    _worker_samples = samples
+    torch.set_num_threads(cpu_threads)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def _prepare_crop(cursor):
+    # Pass preprocessed CPU tensors through the pipe. A large queue of Torch shared
+    # tensor storages can exhaust the small /dev/shm provided by cluster containers.
+    stream = io.BytesIO()
+    pickler = pickle.Pickler(stream, protocol=5)
+    pickler.dispatch_table = {torch.Tensor: lambda tensor: (torch.from_numpy, (tensor.detach().numpy(),))}
+    pickler.dump(_worker_samples[cursor])
+    return stream.getvalue()
+
+
 @contextmanager
-def _scene_loader(samples, positions, workers):
-    """Prepare a bounded number of CPU scenes without advancing the saved cursor."""
+def _scene_loader(samples, positions, workers, *, prefetch=None, backend="thread", cpu_threads=1):
+    """Prepare a bounded queue of CPU scenes in the original cursor order."""
     if not workers:
         yield (samples[cursor] for cursor in positions)
         return
-    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="enu-crop")
+    processes = backend == "process"
+    if processes:
+        pool = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+                                   initializer=_init_crop_worker, initargs=(samples, cpu_threads))
+        prepare = _prepare_crop
+    else:
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="enu-crop")
+        prepare = samples.__getitem__
     cursors = iter(positions)
     prepared = deque()
 
     def submit():
         cursor = next(cursors, None)
         if cursor is not None:
-            prepared.append(pool.submit(samples.__getitem__, cursor))
+            prepared.append(pool.submit(prepare, cursor))
 
     def consume():
         while prepared:
             sample = prepared.popleft().result()
             submit()
-            yield sample
+            yield pickle.loads(sample) if processes else sample
 
     try:
-        for _ in range(workers):
+        for _ in range(prefetch if prefetch is not None else workers):
             submit()
         yield consume()
     finally:
@@ -395,7 +422,7 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                       *, objective, to_device, errors, checkpoint, record, precision, scaler,
                       workers=0, monitor=None, validation=None, control_group=None,
                       clip_gradients=None, render_preview=None, validation_interval=None, record_many=None,
-                      profile_updates=0, batch_size=1):
+                      profile_updates=0, batch_size=1, loader_options=None):
     options = cfg["train"]
     crops, epochs, world = len(sampler), options["max_epochs"], get_world_size()
     stage4 = cfg.get("stage4")
@@ -427,10 +454,13 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
     with _stop_signals() as stopping:
         if progress["step"] == progress["cursor"] == 0:
             save()
-        if world > 1 and is_main_process():
-            print(f"[startup] Preparing first scene with {workers} CPU prefetch workers per rank", flush=True)
+        loader_options = loader_options or {}
+        if (world > 1 or loader_options) and is_main_process():
+            backend = loader_options.get("backend", "thread")
+            depth = loader_options.get("prefetch") or workers
+            print(f"[startup] Crop loader per GPU: {workers} {backend} workers, prefetch depth {depth}", flush=True)
         samples = SceneSamples(sampler, cfg["seed"], paired)
-        with _scene_loader(samples, positions, workers) as data:
+        with _scene_loader(samples, positions, workers, **loader_options) as data:
             while progress["cursor"] < positions.limit and progress["step"] < stop:
                 start = time.perf_counter()
                 if device.type == "cuda":
@@ -507,7 +537,8 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                             invalid |= not finite
                             _, supports, _, examples, extra = report
                             local_usable += not extra.get("no_loss", False)
-                            local_support += supports.get("coarse", 0)
+                            if stage4 is None or stage4.get("mode") != "frozen":
+                                local_support += supports.get("coarse", 0)
                             if stage4 is not None:
                                 local_support += supports.get("render_rgb", 0)
                                 local_renders += bool(supports.get("render_rgb"))

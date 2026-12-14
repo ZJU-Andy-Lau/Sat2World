@@ -68,38 +68,43 @@ class PhaseTimes:
         self.calls.clear()
 
 
-def profile_loader(samples, cursors, workers, repeats):
-    """Time the production ordered producer with a consumer that requests data immediately."""
-    class TimedSamples:
-        def __getitem__(self, position):
-            start = perf_counter()
-            sample = samples[position]
-            meta = sample["metadata"]
-            row = {"cursor": position + 1, "scene": meta["scene"], "views": meta["view_ids"],
-                   "crop_search": meta.get("crop_search", "legacy")}
-            if "crop_failure" in sample:
-                row["crop_failure"] = sample["crop_failure"]
-            row["prepare_seconds"] = round(perf_counter() - start, 4)
-            # Keep the actual payload in the prefetch queue, just like the trainer.
-            return row, sample
+class TimedSamples:
+    def __init__(self, samples):
+        self.samples = samples
 
-    positions = [cursor - 1 for cursor in cursors]
-    for replay in range(1, repeats + 1):
+    def __getitem__(self, position):
         start = perf_counter()
-        rows = []
-        with _scene_loader(TimedSamples(), positions, workers) as data:
+        sample = self.samples[position]
+        meta = sample["metadata"]
+        row = {"cursor": position + 1, "scene": meta["scene"], "views": meta["view_ids"],
+               "crop_search": meta.get("crop_search", "legacy"), "prepare_seconds": round(perf_counter() - start, 4)}
+        if "crop_failure" in sample:
+            row["crop_failure"] = sample["crop_failure"]
+        return row, sample
+
+
+def profile_loader(samples, cursors, workers, repeats, loader):
+    """Reuse the same workers across replays, as during multiple training epochs."""
+    positions = [cursor - 1 for cursor in cursors]
+    start = perf_counter()
+    with _scene_loader(TimedSamples(samples), positions * repeats, workers, **loader) as data:
+        for replay in range(1, repeats + 1):
+            rows = []
             for _ in positions:
                 requested = perf_counter()
                 row, sample = next(data)
                 row["consumer_wait_seconds"] = round(perf_counter() - requested, 4)
                 rows.append(row)
                 del sample
-        elapsed = perf_counter() - start
-        failures = sum("crop_failure" in row for row in rows)
-        print(json.dumps({"replay": replay, "workers": workers, "samples": len(rows),
-                          "failures": failures, "wall_seconds": round(elapsed, 4),
-                          "valid_crops_per_second": round((len(rows) - failures) / elapsed, 4),
-                          "crops": rows}, separators=(",", ":")), flush=True)
+            end = perf_counter()
+            elapsed = end - start
+            failures = sum("crop_failure" in row for row in rows)
+            print(json.dumps({"replay": replay, "workers": workers, "backend": loader["backend"],
+                              "prefetch_crops": loader["prefetch"] or workers,
+                              "samples": len(rows), "failures": failures, "wall_seconds": round(elapsed, 4),
+                              "valid_crops_per_second": round((len(rows) - failures) / elapsed, 4),
+                              "crops": rows}, separators=(",", ":")), flush=True)
+            start = end
 
 
 def main():
@@ -111,6 +116,10 @@ def main():
                         help="Override the run's training crop strategy for this replay")
     parser.add_argument("--threads", type=int, default=2, help="PyTorch CPU threads used during a replay")
     parser.add_argument("--workers", type=int, help="Benchmark the training prefetcher with N workers (0 is serial)")
+    parser.add_argument("--loader-backend", choices=("thread", "process"), default="thread")
+    parser.add_argument("--prefetch-crops", type=int)
+    parser.add_argument("--worker-threads", type=int, default=1)
+    parser.add_argument("--local-data-root", type=Path)
     parser.add_argument("--data-index-cache", type=Path, default=Path("work_dirs/enu_data_index"))
     args = parser.parse_args()
     if min(*args.cursor, args.repeats, args.threads) < 1:
@@ -118,6 +127,11 @@ def main():
 
     if args.workers is not None and args.workers < 0:
         parser.error("workers must be nonnegative")
+
+    if args.worker_threads < 1 or (args.prefetch_crops is not None and args.prefetch_crops < 1):
+        parser.error("worker thread count and prefetch depth must be positive")
+    if args.loader_backend == "process" and not args.workers:
+        parser.error("--loader-backend process requires positive --workers")
 
     manifest_path = args.run / "data_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -128,13 +142,20 @@ def main():
                               crops_per_scene=stage4["crops_per_scene"], source_views=stage4.get("source_views"),
                               dataset_fingerprint=None)
     torch.set_num_threads(args.threads)
-    sampler, _, _ = _reuse_stage4_data(request, cfg, manifest_path)
+    sampler, _, manifest = _reuse_stage4_data(request, cfg, manifest_path)
+    if args.local_data_root:
+        from dataset.stage4_mirror import use_mirror
+        use_mirror(sampler, manifest, args.local_data_root)
     guided = stage4.get("guided_crops", False) if args.guided_crops is None else args.guided_crops
     sampler.config = {**sampler.config, "guided_crops": guided}
     sampler.defer_coverage = environment.get("performance", {}).get("gpu_render_coverage", False)
     samples = SceneSamples(sampler, cfg["seed"], paired=False)
     if args.workers is not None:
-        profile_loader(samples, args.cursor, args.workers, args.repeats)
+        depth = args.prefetch_crops
+        if depth is None and args.loader_backend == "process":
+            depth = 2 * args.workers
+        loader = {"backend": args.loader_backend, "prefetch": depth, "cpu_threads": args.worker_threads}
+        profile_loader(samples, args.cursor, args.workers, args.repeats, loader)
         return
     timing = PhaseTimes()
 

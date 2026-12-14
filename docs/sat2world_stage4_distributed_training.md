@@ -154,3 +154,22 @@ python -m scripts.profile_stage4_data "$RUN" --cursor 52 65 --repeats 2 --guided
 - 本机 4090 用 torchrun 和 FP16 完成全场景 512 全点训练，从 U1 恢复至 U4。六个场景游标连续，更新场景数为 2、1、2、1。核对了 GradScaler、RNG、提交日志字节位置、原有匹配/几何标签以及 512 的融合、单源和低视角图。
 - 同一张 4090 上用 BF16 和独立验证根完成两步更新，检查了原有验证匹配、几何和损失字段、3DGS 指标以及全部预览。全量预检另外验证了三场景、51 张影像的数据根。57 项 ENU 回归测试通过。
 - 本机仅有一张 GPU。四卡 NCCL、目标服务器数据预检、实际显存与吞吐留待目标服务器的 `--max-updates 2` 验收。
+
+## 单卡预取与本地镜像
+
+服务器上一次更新累计 32 个场景时，单次前向也取 32 个场景会让 GPU 等到最后一个场景才开始计算。设置 `--batch-size 4 --accumulate-steps 8` 可把同一次更新分成八组，每组到齐即可开始计算。原有游标、每次更新的计划场景数以及学习率调度可从断点恢复。
+
+- `--loader-backend process` 让每个 worker 在独立 CPU 进程内准备裁块。默认线程模式仍可用于 A/B。进程只接触 CPU 数据。固定游标的裁切和增强随机数与 worker 数无关。
+- `--prefetch-crops 32` 将每卡在途裁块上限扩到 32，包含正在执行和已经完成的任务。推荐以 4～6 个进程、`--worker-threads 1` 起测，依据任务的 CPU 配额和宿主内存调整。多卡时 worker 和队列深度按卡计。
+- 冻结几何时可以指定 `--frozen-diagnostics-every 32`，按全局裁块游标周期记录完整几何诊断，并在预览时记录匹配及几何图。快速仿射与稠密点误差和渲染指标继续按裁块计算。设为 0 时仅在预览时跑完整诊断。联合训练仍执行完整几何损失。
+- NFS 元数据耗时较高时，把不可变的训练集复制到节点本地 SSD。镜像需要足够的磁盘空间。镜像生成器校验清单里的文件指纹，保留 TIFF 的附属掩码，复制完成后才发布。原 manifest 和断点继续记录原数据集身份。节点被回收后在新节点重建镜像。
+
+```bash
+RUN=./work_dirs/1214_stage4_jax_512_1A100_512_640k
+LOCAL_DATA=/path/on/local/nvme/JAX_train_sat2world
+python -m scripts.stage4_local_data "$RUN/data_manifest.json" "$LOCAL_DATA" --workers 8
+```
+
+在训练命令中保留原 `--data-root` 与 `--reuse-data-manifest`，并加入 `--local-data-root "$LOCAL_DATA"`。镜像路径应指向节点本地文件系统。可以用 `findmnt -T "$(dirname "$LOCAL_DATA")"` 检查。
+
+对照实验使用相同范围和同一断点。数据回放可用 `python -m scripts.profile_stage4_data "$RUN" --cursor {251..298} --workers 4 --threads 1 --loader-backend process --prefetch-crops 32 --local-data-root "$LOCAL_DATA"`。逐项切换线程与进程，以及有无本地镜像。正式训练比较同等规模的更新区间，用 `diagnose_stage4_events.py` 检查 `wall_crops_per_second`、`max_input_wait_seconds` 和峰值显存。

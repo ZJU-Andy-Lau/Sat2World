@@ -4,6 +4,7 @@ import argparse
 from collections import defaultdict
 from contextlib import ExitStack
 from datetime import timedelta
+from functools import partial
 import faulthandler
 import fcntl
 import hashlib
@@ -77,6 +78,12 @@ def parse_args():
     parser.add_argument("--crops-per-scene", type=int, default=2)
     parser.add_argument("--val-crops", type=int, default=6)
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--loader-backend", choices=("thread", "process"), default="thread")
+    parser.add_argument("--prefetch-crops", type=int, help="Maximum queued crops per GPU, including running tasks")
+    parser.add_argument("--worker-threads", type=int, default=1, help="CPU Torch threads per process worker")
+    parser.add_argument("--local-data-root", type=Path, help="Verified node-local mirror of the reused training manifest")
+    parser.add_argument("--frozen-diagnostics-every", type=int, default=1,
+                        help="Run full frozen geometry diagnostics every N crops and on previews (0 means previews only)")
     parser.add_argument("--profile-updates", type=int, default=0,
                         help="Record synchronized phase times in events.jsonl for the first N updates")
     parser.add_argument("--guided-crops", action="store_true",
@@ -94,6 +101,14 @@ def parse_args():
     args = parser.parse_args()
     if args.workers < 0 or min(args.crops_per_scene, args.val_crops) < 1:
         parser.error("worker and crop counts are invalid")
+    if args.worker_threads < 1 or (args.prefetch_crops is not None and args.prefetch_crops < 1):
+        parser.error("worker thread count and prefetch depth must be positive")
+    if args.loader_backend == "process" and not args.workers:
+        parser.error("--loader-backend process requires positive --workers")
+    if args.local_data_root and not args.reuse_data_manifest:
+        parser.error("--local-data-root requires --reuse-data-manifest")
+    if args.frozen_diagnostics_every < 0:
+        parser.error("--frozen-diagnostics-every must be nonnegative")
     if args.profile_updates < 0:
         parser.error("--profile-updates must be nonnegative")
     if (args.batch_size != 1 or args.profile_updates or args.gpu_render_coverage or args.guided_crops
@@ -848,7 +863,14 @@ def _stage4_data(args, cfg):
 
 
 def _distributed_errors(cfg, stats, extra):
-    return _distributed_scene_errors(cfg, stats, extra) if stats is not None else {}
+    if stats is not None:
+        return _distributed_scene_errors(cfg, stats, extra)
+    metrics = extra.get("gaussians", {})
+    keys = ("affine_error_px", "affine_identity_px", "height_error_m", "xy_error_m")
+    errors = {key: metrics[key] for key in keys if key in metrics}
+    if "point_error_m" in metrics:
+        errors["3d_error_m"] = metrics["point_error_m"]
+    return errors
 
 
 def _distributed_main(args, cfg, stack):
@@ -891,7 +913,15 @@ def _distributed_main(args, cfg, stack):
     resume_path = primary(prepare_work)
     if is_main_process():
         print(f"[startup] Preparing training data at {args.data_root}", flush=True)
-    sampler, validation, manifest = primary(lambda: _stage4_data(args, cfg))
+    def prepare_data():
+        sampler, validation, manifest = _stage4_data(args, cfg)
+        if args.local_data_root:
+            from dataset.stage4_mirror import use_mirror
+            use_mirror(sampler, manifest, args.local_data_root)
+            print(f"[startup] Reading training rasters and RPCs from {args.local_data_root}", flush=True)
+        return sampler, validation, manifest
+
+    sampler, validation, manifest = primary(prepare_data)
 
     def persist_data():
         prefix = "evaluation_" if args.eval_only else "preflight_" if args.preflight_only and resume_path else ""
@@ -977,9 +1007,16 @@ def _distributed_main(args, cfg, stack):
     if is_main_process() and args.batch_size > 1:
         print(f"[startup] Up to {args.batch_size} scenes per forward per GPU, "
               f"{cfg['train']['accumulate_steps']} scenes per update per GPU", flush=True)
+    depth = args.prefetch_crops
+    if depth is None and args.loader_backend == "process":
+        depth = max(2 * args.workers, args.batch_size)
+    loader = {"backend": args.loader_backend, "prefetch": depth, "cpu_threads": args.worker_threads}
     performance = {"batch_size": args.batch_size, "workers": args.workers, "gpu_render_coverage": args.gpu_render_coverage,
                    "activation_checkpointing": model.geometry.omega.use_checkpoint,
-                   "profile_updates": args.profile_updates}
+                   "profile_updates": args.profile_updates, "loader_backend": args.loader_backend,
+                   "prefetch_crops": (depth or args.workers) if args.workers else 0,
+                   "worker_threads": args.worker_threads, "frozen_diagnostics_every": args.frozen_diagnostics_every,
+                   "local_data_root": str(args.local_data_root) if args.local_data_root else None}
     primary(persist_data)
     primary(lambda: atomic_json(work / "environment.json", {**provenance, **immutable, "distributed": execution,
                          "performance": performance, "device": torch.cuda.get_device_name(device),
@@ -1097,12 +1134,13 @@ def _distributed_main(args, cfg, stack):
                                        options.get("gaussian_gradient_clip"))["gradient_norm"]
 
     train_distributed(model, sampler, optimizer, scheduler, cfg, device, progress, stop,
-                      objective=distributed_stage4_objective, to_device=to_device, errors=_distributed_errors,
+                      objective=partial(distributed_stage4_objective, frozen_diagnostics_every=args.frozen_diagnostics_every),
+                      to_device=to_device, errors=_distributed_errors,
                       checkpoint=checkpoint, record=record, precision=precision, scaler=scaler, workers=args.workers,
                       monitor=writer, validation=validation_pass if validation is not None else None,
                       control_group=control, clip_gradients=clip, render_preview=preview,
                       validation_interval=options["eval_interval"], record_many=record_many,
-                      profile_updates=args.profile_updates, batch_size=args.batch_size)
+                      profile_updates=args.profile_updates, batch_size=args.batch_size, loader_options=loader)
 
 
 @elastic_record
@@ -1118,8 +1156,11 @@ def main():
     cfg["stage4"].update(source_views=args.source_views, crops_per_scene=args.crops_per_scene, val_crops=args.val_crops)
     if args.guided_crops:
         cfg["stage4"]["guided_crops"] = True
+    if args.frozen_diagnostics_every != 1 and cfg["stage4"]["mode"] != "frozen":
+        raise ValueError("--frozen-diagnostics-every can only be changed with frozen geometry")
     distributed = (args.distributed or int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.precision != "auto"
                    or args.profile_updates or args.gpu_render_coverage or args.disable_activation_checkpointing
+                   or args.loader_backend != "thread" or args.prefetch_crops is not None or args.frozen_diagnostics_every != 1
                    or args.batch_size > 1 or args.all_scenes or args.accumulate_steps or args.preflight_only
                    or args.dataset_fingerprint
                    or args.prepared_data or args.reuse_data_manifest)

@@ -80,6 +80,56 @@ class Stage4Test(unittest.TestCase):
             self.assertAlmostEqual(events.Scalars("train/match_error_px")[-1].value, 4.5)
             self.assertIn("train/render/rgb", tags["images"])
 
+    def test_sparse_geometry_logging_uses_the_original_reference_and_height_support(self):
+        from loss.enu_stage4_objective import geometry_metrics
+        from scripts.stage4_3dgs import _distributed_errors
+
+        correction = torch.eye(3, dtype=torch.float64).repeat(2, 1, 1)
+        truth = correction.clone()
+        truth[1, 0, 2] = 4
+        valid = torch.ones((2, 1, 1), dtype=torch.bool)
+        surface = {"correction": correction, "points": torch.zeros(2, 1, 1, 3),
+                   "up": torch.tensor([[[2.]], [[4.]]]), "image_valid": valid,
+                   "valid": torch.tensor([[[True]], [[False]]])}
+        sample = {"geometry": {"target_affines": truth,
+                               "dense": {"enu_m": torch.zeros_like(surface["points"]), "valid": valid}}}
+        metrics = geometry_metrics(surface, sample, training_metrics=True)
+        errors = _distributed_errors({}, None, {"gaussians": metrics})
+        self.assertEqual(errors["affine_error_px"], 4.)
+        self.assertEqual(errors["affine_identity_px"], 4.)
+        self.assertEqual(errors["height_error_m"], 3.)
+        self.assertEqual(errors["3d_error_m"], 0.)
+
+    def test_local_mirror_preserves_fingerprints_and_raster_sidecars(self):
+        from dataset.stage4_mirror import build_mirror, use_mirror
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            local = Path(folder) / "local"
+            view_dir = root / "scene_0" / "view_0"
+            view_dir.mkdir(parents=True)
+            names = ("image.tif", "height.tif", "rpc.txt")
+            paths = [view_dir / name for name in names]
+            mask = view_dir / "image.tif.msk"
+            for path in (*paths, mask):
+                path.write_bytes(path.name.encode())
+            entries = {str(path): [path.stat().st_size, path.stat().st_mtime_ns] for path in paths}
+            manifest = {"train_root": str(root), "source_stat": entries, "train_crops_per_epoch": 1}
+            build_mirror(manifest, local, 2)
+            build_mirror({**manifest, "train_crops_per_epoch": 2}, local, 2)
+            view = ViewRecord(0, 0, *map(str, paths), (512, 512))
+            scene = SceneRecord(0, [view])
+            sampler = SimpleNamespace(scenes=[(scene, None, None, None, None)])
+            use_mirror(sampler, manifest, local)
+            actual = sampler.scenes[0][0].views[0]
+            self.assertEqual(Path(actual.image_path).read_bytes(), paths[0].read_bytes())
+            self.assertEqual(Path(actual.image_path + ".msk").read_bytes(), mask.read_bytes())
+            self.assertEqual(manifest["source_stat"], entries)
+            paths[0].write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "fingerprint changed"):
+                build_mirror(manifest, Path(folder) / "incomplete", 2)
+            self.assertFalse((Path(folder) / "incomplete").exists())
+
     def test_prepared_data_preserves_sampler_and_skips_source_access(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "unmounted"
