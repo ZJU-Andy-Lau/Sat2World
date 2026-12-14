@@ -1,0 +1,116 @@
+"""Replay selected stage-four crops on CPU and report time spent in each preparation phase."""
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+from functools import wraps
+import json
+from pathlib import Path
+from time import perf_counter
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from dataset import enu_dataset, enu_epoch_dataset, enu_stage4_dataset, phase1_dataset
+from engine.enu_ddp import SceneSamples
+from geometry.rpc import RPCModelParameterTorch
+from scripts.stage4_3dgs import _reuse_stage4_data
+
+
+PHASES = (
+    (enu_epoch_dataset, "_prepare_epoch_scene", "scene_footprint"),
+    (enu_epoch_dataset.EpochENUSampler, "_sample_crop", "crop_search_other"),
+    (enu_epoch_dataset, "_sample_overlapping_windows", "overlap_check"),
+    (phase1_dataset, "read_rpc_file", "read_rpc"),
+    (RPCModelParameterTorch, "Calculate_Inverse_RPC", "legacy_inverse_rpc"),
+    (enu_epoch_dataset, "read_height_tif", "read_reference_dsm"),
+    (phase1_dataset, "read_image_tif", "read_rgb"),
+    (enu_stage4_dataset, "read_image_tif", "read_heldout_rgb"),
+    (phase1_dataset, "read_height_tif", "read_dsm"),
+    (enu_epoch_dataset, "fit_enu_rpc", "fit_clean_rpc"),
+    (enu_dataset, "fit_enu_rpc", "fit_perturbed_rpc"),
+    (enu_dataset, "_crop_supervision", "match_labels"),
+    (enu_dataset, "_dense_truth", "dense_truth"),
+    (enu_dataset, "enu_ray_grid", "ray_grids"),
+    (enu_stage4_dataset, "_coverage", "cpu_render_coverage"),
+)
+
+
+class PhaseTimes:
+    """Record exclusive wall time so nested work is counted once."""
+
+    def __init__(self):
+        self.seconds = Counter()
+        self.calls = Counter()
+        self.child_times = []
+
+    def measure(self, function, name):
+        @wraps(function)
+        def call(*args, **kwargs):
+            self.child_times.append(0.)
+            start = perf_counter()
+            try:
+                return function(*args, **kwargs)
+            finally:
+                elapsed = perf_counter() - start
+                self.seconds[name] += elapsed - self.child_times.pop()
+                self.calls[name] += 1
+                if self.child_times:
+                    self.child_times[-1] += elapsed
+
+        return call
+
+    def reset(self):
+        self.seconds.clear()
+        self.calls.clear()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path, help="An existing stage-four all-scenes work directory")
+    parser.add_argument("--cursor", type=int, nargs="+", required=True, help="One-based cursor values from batch logs")
+    parser.add_argument("--repeats", type=int, default=2, help="Replays using the same sampler in this process")
+    parser.add_argument("--threads", type=int, default=2, help="PyTorch CPU threads used during a replay")
+    parser.add_argument("--data-index-cache", type=Path, default=Path("work_dirs/enu_data_index"))
+    args = parser.parse_args()
+    if min(*args.cursor, args.repeats, args.threads) < 1:
+        parser.error("cursor, repeats and threads must be positive")
+
+    manifest_path = args.run / "data_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    cfg = json.loads((args.run / "config.json").read_text(encoding="utf-8"))
+    environment = json.loads((args.run / "environment.json").read_text(encoding="utf-8"))
+    stage4 = cfg["stage4"]
+    request = SimpleNamespace(data_root=manifest["train_root"], data_index_cache=args.data_index_cache,
+                              crops_per_scene=stage4["crops_per_scene"], source_views=stage4.get("source_views"),
+                              dataset_fingerprint=None)
+    torch.set_num_threads(args.threads)
+    sampler, _, _ = _reuse_stage4_data(request, cfg, manifest_path)
+    sampler.defer_coverage = environment.get("performance", {}).get("gpu_render_coverage", False)
+    samples = SceneSamples(sampler, cfg["seed"], paired=False)
+    timing = PhaseTimes()
+
+    with ExitStack() as stack:
+        for module, name, label in PHASES:
+            stack.enter_context(patch.object(module, name, timing.measure(getattr(module, name), label)))
+        for turn in range(1, args.repeats + 1):
+            for cursor in args.cursor:
+                timing.reset()
+                start = perf_counter()
+                sample = samples[cursor - 1]
+                elapsed = perf_counter() - start
+                metadata = sample["metadata"]
+                row = {
+                    "cursor": cursor, "replay": turn, "scene": metadata["scene"],
+                    "views": metadata["view_ids"], "total_seconds": round(elapsed, 4),
+                    "phase_seconds": {key: round(value, 4) for key, value in timing.seconds.most_common()},
+                    "calls": dict(timing.calls), "other_seconds": round(elapsed - sum(timing.seconds.values()), 4),
+                }
+                if "crop_failure" in sample:
+                    row["crop_failure"] = sample["crop_failure"]
+                print(json.dumps(row, separators=(",", ":")), flush=True)
+
+
+if __name__ == "__main__":
+    main()
