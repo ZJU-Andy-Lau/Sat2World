@@ -342,29 +342,11 @@ class RPCModelParameterTorch:
         self.Calculate_Inverse_RPC()
 
     def RPC_PLH_COEF(self, P, L, H):
-        n_num = P.shape[0]
-        coef = torch.zeros((n_num, 20), dtype=torch.double, device=P.device)
-        coef[:, 0] = 1.0
-        coef[:, 1] = L
-        coef[:, 2] = P
-        coef[:, 3] = H
-        coef[:, 4] = L * P
-        coef[:, 5] = L * H
-        coef[:, 6] = P * H
-        coef[:, 7] = L * L
-        coef[:, 8] = P * P
-        coef[:, 9] = H * H
-        coef[:, 10] = P * L * H
-        coef[:, 11] = L * L * L
-        coef[:, 12] = L * P * P
-        coef[:, 13] = L * H * H
-        coef[:, 14] = L * L * P
-        coef[:, 15] = P * P * P
-        coef[:, 16] = P * H * H
-        coef[:, 17] = L * L * H
-        coef[:, 18] = P * P * H
-        coef[:, 19] = H * H * H
-        return coef
+        P, L, H = torch.broadcast_tensors(P, L, H)
+        ll, pp, hh = L * L, P * P, H * H
+        return torch.stack((torch.ones_like(P), L, P, H, L * P, L * H, P * H, ll, pp, hh,
+                            P * L * H, ll * L, L * P * P, L * H * H, ll * P, pp * P,
+                            P * H * H, ll * H, pp * H, hh * H), dim=-1).double()
 
     def convert_tensor(self, arr, device):
         if isinstance(arr, torch.Tensor):
@@ -456,6 +438,13 @@ class RPCModelParameterTorch:
         """
         From (lat, lon, hei) to (samp, line) using the direct RPC.
         """
+        samp, line, _, _ = self.project_with_denominators(inlat, inlon, inhei)
+        if output_type == 'numpy':
+            return samp.cpu().numpy(), line.cpu().numpy()
+        return samp, line
+
+    def project_with_denominators(self, inlat, inlon, inhei):
+        """Return the image projection and its two unclamped RPC denominators."""
         lat = self.convert_tensor(inlat, self.device)
         lon = self.convert_tensor(inlon, self.device)
         hei = self.convert_tensor(inhei, self.device)
@@ -489,12 +478,9 @@ class RPCModelParameterTorch:
         if not is_batched:
             line_final = line_final.squeeze(0)
             samp_final = samp_final.squeeze(0)
-
-        if output_type == 'numpy':
-            samp_final = samp_final.cpu().numpy()
-            line_final = line_final.cpu().numpy()
-
-        return samp_final, line_final
+            SDEM = SDEM.squeeze(0)
+            LDEM = LDEM.squeeze(0)
+        return samp_final, line_final, SDEM, LDEM
 
     def RPC_PHOTO2OBJ(self, insamp, inline, inhei, output_type='tensor'):
         """

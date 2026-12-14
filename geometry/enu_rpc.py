@@ -17,6 +17,17 @@ from geometry.phase1_geometry import SIZE, apply_pixel_transform, ecef, unprojec
 # Coefficient order is part of the on-disk format.
 EXPONENTS = tuple((degree - b - c, b, c)
                   for degree in range(4) for c in range(degree + 1) for b in range(degree - c + 1))
+# Each derivative of a cubic is a quadratic in the first ten basis terms.
+# For CPU ray grids, contract the small coefficient table instead of materializing
+# an N x 20 x 3 basis Jacobian for every Newton iteration.
+_QUADRATIC = EXPONENTS[:10]
+_DERIVATIVE_INDEX = torch.tensor([
+    [EXPONENTS.index(tuple(power + (i == axis) for i, power in enumerate(term))) for term in _QUADRATIC]
+    for axis in range(3)
+])
+_DERIVATIVE_FACTOR = torch.tensor([[term[axis] + 1 for term in _QUADRATIC] for axis in range(3)])
+
+
 FIT_VERSION = 2
 
 
@@ -73,8 +84,9 @@ def _basis(x, derivatives=False):
 
 
 def _evaluate(x, coefficients, derivatives=False):
-    basis = _basis(x, derivatives)
-    values, gradient = basis if derivatives else (basis, None)
+    compact = derivatives and x.device.type == "cpu"
+    basis = _basis(x, derivatives and not compact)
+    values, gradient = basis if derivatives and not compact else (basis, None)
     numerator, denominator = coefficients.unbind(-2)
     num, den = values @ numerator.T, values @ denominator.T
     regular = (den > 0.05).all(-1) & den.isfinite().all(-1)
@@ -82,7 +94,13 @@ def _evaluate(x, coefficients, derivatives=False):
     result = num / safe
     valid = regular & result.isfinite().all(-1)
     if derivatives:
-        jacobian = ((numerator @ gradient) - result[..., None]*(denominator @ gradient)) / safe[..., None]
+        if compact:
+            derived = coefficients[..., _DERIVATIVE_INDEX] * _DERIVATIVE_FACTOR
+            evaluated = values[..., :10] @ derived.flatten(0, 2).T
+            dnum, dden = evaluated.unflatten(-1, (*coefficients.shape[:2], 3)).unbind(-2)
+        else:
+            dnum, dden = numerator @ gradient, denominator @ gradient
+        jacobian = (dnum - result[..., None] * dden) / safe[..., None]
         return result, valid, jacobian
     return result, valid
 
@@ -129,10 +147,12 @@ class ENURPC:
             good = good & ok & usable
             en = en + torch.where(good[..., None], solution.clamp(-20.0, 20.0), 0.0)
         xyz = torch.cat((en, up[..., None]), -1)
-        projected, ok, gradient = self.project(xyz, jacobian=True)
+        final = self.project(xyz, jacobian=jacobian)
+        projected, ok = final[:2]
         error = (projected-pixels).norm(dim=-1)
         good = good & ok & error.isfinite() & (error <= 0.05)
         if jacobian:
+            gradient = final[2]
             inv, usable = _inverse2(gradient[..., :2])
             return xyz, good & usable, error, inv, -(inv @ gradient[..., 2:])[..., 0]
         return xyz, good, error

@@ -77,11 +77,14 @@ def _iou_lower_bound(inner, outer):
     return common.area / unary_union(outer).area
 
 
-def _sample_overlapping_windows(views, reference_window, frame, jitter, threshold, rng):
+def _sample_overlapping_windows(views, reference_window, frame, jitter, threshold, rng, *, nominal=None):
     """Sample within per-view origin intervals whose joint IoU is bounded below."""
-    centered = [reference_window] + [_window_at_anchor(view, frame.origin[None]) for view in views[1:]]
-    footprints = [_footprint(view, window, frame) for view, window in zip(views, centered, strict=True)]
-    nominal_iou = footprint_iou(footprints)
+    if nominal is None:
+        centered = [reference_window] + [_window_at_anchor(view, frame.origin[None]) for view in views[1:]]
+        footprints = [_footprint(view, window, frame) for view, window in zip(views, centered, strict=True)]
+        nominal_iou = footprint_iou(footprints)
+    else:
+        centered, footprints, nominal_iou = nominal
     if nominal_iou < threshold:
         raise UnusableCrop(f"centered footprint IoU {nominal_iou:.4f}")
 
@@ -272,6 +275,12 @@ class EpochENUSampler:
         rng = np.random.default_rng(np.random.SeedSequence(entropy))
         size = int(rng.choice(sizes))
         candidates_by_size = [size]+[int(n) for n in rng.permutation(list(sizes)) if n != size]
+        if self.config.get("guided_crops"):
+            crop = self._guided_crop(scene, candidates, regions, height, candidates_by_size,
+                                     slot, entropy, reference_frame)
+            if crop is not None:
+                crop["metadata"]["crop_search"] = "guided"
+                return crop
         last_error = None
         jitter = self.config.get("crop_jitter_px", 0)
         threshold = self.config["min_footprint_iou"]
@@ -299,29 +308,78 @@ class EpochENUSampler:
                             windows, iou, radius, bound = _sample_overlapping_windows(
                                 views, reference_window, frame, jitter, threshold, rng,
                             )
-                            input_height = ground_height
-                            jitter_m = self.config.get("height_jitter_m", 0.)
-                            if jitter_m:
-                                height_rng = np.random.default_rng(np.random.SeedSequence(entropy + [0x4848]))
-                                input_height += float(height_rng.uniform(-jitter_m, jitter_m))
-                                frame = ENUFrame.at(_reference_origin(reference, reference_window, input_height))
-                            fitted = [fit_enu_rpc(cached_rpc(view.rpc_path), frame, win[2:], self.config["fit"],
-                                                  pixel_origin=win[:2]) for view, win in zip(views, windows, strict=True)]
-                            cameras = [CropCamera(rpc, torch.eye(3, dtype=torch.float64)) for rpc, _ in fitted]
-                            base = self._assemble_crop(scene, frame, views, windows, cameras,
-                                                       [report for _, report in fitted], slot, rng)
+                            return self._finish_crop(scene, reference, reference_window, frame, ground_height,
+                                                     ground_support, views, windows, iou, radius, bound, slot,
+                                                     entropy, rng)
                         except (RPCFitError, UnusableCrop) as error:
                             last_error = str(error)
                             continue
-                        base["geometry"]["rpc_pixel_space"] = "crop"
-                        base["metadata"].update(variant="online", footprint_iou=iou, rpc_pixel_space="crop",
-                                                crop_safe_radius_px=radius, crop_iou_lower_bound=bound,
-                                                ground_height_m=ground_height, ground_height_support=ground_support)
-                        if self.config.get("height_jitter_m"):
-                            base["metadata"]["input_height_m"] = input_height
-                        return base
         raise UnusableCrop(f"epoch {epoch + 1}, scene {scene.scene_id}, crop {slot}: "
                            f"no valid overlapping group in {list(sizes)} views ({last_error})")
+
+    def _finish_crop(self, scene, reference, reference_window, frame, ground_height, ground_support,
+                     views, windows, iou, radius, bound, slot, entropy, rng):
+        input_height = ground_height
+        jitter_m = self.config.get("height_jitter_m", 0.)
+        if jitter_m:
+            height_rng = np.random.default_rng(np.random.SeedSequence(entropy + [0x4848]))
+            input_height += float(height_rng.uniform(-jitter_m, jitter_m))
+            frame = ENUFrame.at(_reference_origin(reference, reference_window, input_height))
+        fitted = [fit_enu_rpc(cached_rpc(view.rpc_path), frame, win[2:], self.config["fit"],
+                              pixel_origin=win[:2]) for view, win in zip(views, windows, strict=True)]
+        cameras = [CropCamera(rpc, torch.eye(3, dtype=torch.float64)) for rpc, _ in fitted]
+        base = self._assemble_crop(scene, frame, views, windows, cameras,
+                                   [report for _, report in fitted], slot, rng)
+        base["geometry"]["rpc_pixel_space"] = "crop"
+        base["metadata"].update(variant="online", footprint_iou=iou, rpc_pixel_space="crop",
+                                crop_safe_radius_px=radius, crop_iou_lower_bound=bound,
+                                ground_height_m=ground_height, ground_height_support=ground_support)
+        if self.config.get("height_jitter_m"):
+            base["metadata"]["input_height_m"] = input_height
+        return base
+
+    def _guided_crop(self, scene, candidates, regions, height, sizes, slot, entropy, reference_frame):
+        """Grow an overlapping group at one fixed ground point before trying another DSM window."""
+        rng = np.random.default_rng(np.random.SeedSequence([*entropy, 0x475250]))
+        threshold = self.config["min_footprint_iou"]
+        jitter = self.config.get("crop_jitter_px", 0)
+        for size in sizes:
+            for ref_index in rng.permutation(len(candidates))[:8]:
+                reference = candidates[ref_index]
+                others = [candidates[i] for i in rng.permutation(len(candidates)) if i != ref_index]
+                region = regions[reference.view_id]
+                shared = region.intersection(regions[others[0].view_id]) if others else region
+                try:
+                    proposal = _propose_ground_anchor(shared if shared.area > 0 else region, height, rng)
+                    window = _window_at_anchor(reference, proposal)
+                    frame, ground, support = reference_frame(reference, window)
+                    shapes = [_footprint(reference, window, frame)]
+                except UnusableCrop:
+                    continue
+                views, windows = [reference], [window]
+                for other in others:
+                    try:
+                        centered = _window_at_anchor(other, frame.origin[None])
+                        shape = _footprint(other, centered, frame)
+                        # Adding another polygon can only shrink the intersection and grow the union.
+                        iou = footprint_iou([*shapes, shape])
+                        if iou < threshold:
+                            continue
+                        if len(views) + 1 < size:
+                            views.append(other)
+                            windows.append(centered)
+                            shapes.append(shape)
+                            continue
+                        group = [*views, other]
+                        sampled, actual, radius, bound = _sample_overlapping_windows(
+                            group, window, frame, jitter, threshold, rng,
+                            nominal=([*windows, centered], [*shapes, shape], iou),
+                        )
+                        return self._finish_crop(scene, reference, window, frame, ground, support, group,
+                                                 sampled, actual, radius, bound, slot, entropy, rng)
+                    except (UnusableCrop, RPCFitError):
+                        continue
+        return None
 
     def draw_affine_observation(self, base, epoch, cursor, *, paired=False, augment_coordinates=True):
         """Resample a scene's crop if the perturbed camera cannot be fitted."""

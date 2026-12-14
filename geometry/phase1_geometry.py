@@ -27,15 +27,7 @@ def project(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Project (lat_deg, lon_deg, height_m) and test the unclamped denominators."""
     lat, lon, height = geodetic.double().unbind(-1)
-    normalized = (
-        (lat - rpc.LAT_OFF) / rpc.LAT_SCALE,
-        (lon - rpc.LONG_OFF) / rpc.LONG_SCALE,
-        (height - rpc.HEIGHT_OFF) / rpc.HEIGHT_SCALE,
-    )
-    coeffs = rpc.RPC_PLH_COEF(*normalized)
-    line_den = (coeffs * rpc.LDEM).sum(-1)
-    samp_den = (coeffs * rpc.SDEM).sum(-1)
-    samp, line = rpc.RPC_OBJ2PHOTO(lat, lon, height)
+    samp, line, samp_den, line_den = rpc.project_with_denominators(lat, lon, height)
     pixels = apply_pixel_transform(torch.stack((line, samp), dim=-1), full_to_crop)
     valid = pixels.isfinite().all(-1) & geodetic.isfinite().all(-1)
     valid &= (line_den.abs() >= 1e-6) & (samp_den.abs() >= 1e-6)
@@ -76,7 +68,8 @@ def unproject(
         delta = torch.linalg.solve(damped, (transpose @ residual[use].unsqueeze(-1)).squeeze(-1))
         delta = torch.where(well_formed[:, None], delta.clamp(-1e-3, 1e-3), 0.0)
         geo[use, :2] += delta
-    projected, valid = project(rpc, geo, full_to_crop)
+    else:
+        projected, valid = project(rpc, geo, full_to_crop)
     error = (pixels - projected).norm(dim=-1)
     return geo, valid & (error <= tolerance), error
 

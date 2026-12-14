@@ -144,13 +144,13 @@ def main():
     run = {
         **pick(environment, ("device", "torch", "cuda", "gsplat")),
         **pick(environment.get("distributed", {}), ("world_size", "precision")),
-        **pick(environment.get("performance", {}), ("gpu_render_coverage", "activation_checkpointing", "profile_updates")),
+        **pick(environment.get("performance", {}), ("workers", "gpu_render_coverage", "activation_checkpointing", "profile_updates")),
         **pick(config.get("train", {}), ("accumulate_steps", "max_epochs", "checkpoint_interval")),
         **{name: config["stage4"][name]
-           for name in ("mode", "render_side", "prediction_side", "max_gaussians", "crops_per_scene")
+           for name in ("mode", "render_side", "prediction_side", "max_gaussians", "crops_per_scene", "guided_crops")
            if name in config.get("stage4", {})},
     }
-    if args.workers is not None:
+    if "workers" not in run and args.workers is not None:
         run["workers"] = args.workers
     emit("run", **run, session=session, attempts_in_session=attempts,
          last_event=last_event, log_age_seconds=round(max(0., time.time() - log.stat().st_mtime), 1),

@@ -78,6 +78,8 @@ def parse_args():
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--profile-updates", type=int, default=0,
                         help="Record synchronized phase times in events.jsonl for the first N updates")
+    parser.add_argument("--guided-crops", action="store_true",
+                        help="Use reference-first overlap search for future training crops, including on resume")
     parser.add_argument("--gpu-render-coverage", action="store_true",
                         help="Compute fixed rendering masks on CUDA instead of in the CPU data pipeline")
     parser.add_argument("--disable-activation-checkpointing", action="store_true",
@@ -93,7 +95,7 @@ def parse_args():
         parser.error("worker and crop counts are invalid")
     if args.profile_updates < 0:
         parser.error("--profile-updates must be nonnegative")
-    if (args.profile_updates or args.gpu_render_coverage or args.disable_activation_checkpointing) and (
+    if (args.profile_updates or args.gpu_render_coverage or args.guided_crops or args.disable_activation_checkpointing) and (
         args.eval_only or args.camera_check or args.preflight_only
     ):
         parser.error("profiling and performance options require training")
@@ -271,6 +273,23 @@ def _validate_source(state, config, immutable, resume):
         raise ValueError("exact resume needs the original stage-four configuration and dataset")
 
 
+def _validate_training_source(state, cfg, immutable, resume, enable_guided):
+    """Allow an explicit, one-way change in future crop proposals at an update boundary."""
+    saved_options = state["config"].get("stage4", {})
+    if resume and saved_options.get("guided_crops"):
+        cfg["stage4"]["guided_crops"] = True
+    switching = resume and enable_guided and not saved_options.get("guided_crops")
+    checked = cfg
+    if switching:
+        checked = {**cfg, "stage4": dict(cfg["stage4"])}
+        if "guided_crops" in saved_options:
+            checked["stage4"]["guided_crops"] = saved_options["guided_crops"]
+        else:
+            checked["stage4"].pop("guided_crops")
+    _validate_source(state, checked, immutable, resume)
+    return switching
+
+
 def _mean(rows):
     sums, count = defaultdict(float), defaultdict(int)
     for row in rows:
@@ -431,6 +450,8 @@ def train(model, sampler, validation, cfg, args, state, immutable, writer, *, ge
         restore_rng_state(state["rng"], torch.device("cuda"))
         truncate_event_log(log, progress["cursor"], progress["step"], byte_offset=progress.get("log_offset"))
         append_event(log, {"event": "resume", "cursor": progress["cursor"], "step": progress["step"]})
+        if options.get("guided_crops") and not state["config"]["stage4"].get("guided_crops"):
+            append_event(log, {"event": "enable_guided_crops", "cursor": progress["cursor"], "step": progress["step"]})
 
     def checkpoint(filename="last.pt"):
         if writer:
@@ -622,7 +643,9 @@ def _local_main(args, cfg):
                 immutable["geometry_reference_sha256"] = _file_digest(path.resolve(strict=True))
             else:
                 raise ValueError("initializing from stage four requires the original --geometry-reference")
-        _validate_source(state, cfg, immutable, resume)
+        _validate_training_source(state, cfg, immutable, resume, args.guided_crops)
+        if cfg["stage4"].get("guided_crops"):
+            sampler.config = {**sampler.config, "guided_crops": True}
         model = ENUGaussianModel(args.omega_weights, cfg)
         model.initialize(state)
         model.cuda()
@@ -915,7 +938,7 @@ def _distributed_main(args, cfg, stack):
             immutable["geometry_reference_sha256"] = primary(lambda: _file_digest(path.resolve(strict=True)))
         else:
             raise ValueError("initializing from stage four with validation selection requires --geometry-reference")
-    _validate_source(state, cfg, immutable, resume)
+    switching_crops = _validate_training_source(state, cfg, immutable, resume, args.guided_crops)
     if resume and state.get("distributed", {}).get("execution") != execution:
         raise ValueError("exact resume needs the original trainer, world size and precision; use --init-from to migrate")
 
@@ -940,11 +963,13 @@ def _distributed_main(args, cfg, stack):
         primary(evaluate_only)
         return
 
+    if options.get("guided_crops"):
+        sampler.config = {**sampler.config, "guided_crops": True}
     sampler.defer_coverage = args.gpu_render_coverage
     if args.disable_activation_checkpointing:
         model.geometry.omega.use_checkpoint = False
         model.geometry.ray_attention.activation_checkpointing = False
-    performance = {"gpu_render_coverage": args.gpu_render_coverage,
+    performance = {"workers": args.workers, "gpu_render_coverage": args.gpu_render_coverage,
                    "activation_checkpointing": model.geometry.omega.use_checkpoint,
                    "profile_updates": args.profile_updates}
     primary(persist_data)
@@ -980,6 +1005,9 @@ def _distributed_main(args, cfg, stack):
             truncate_event_log(events, progress["cursor"], progress["step"],
                                byte_offset=state["distributed"]["event_log_offset"])
             record({"event": "resume", "step": progress["step"], "cursor": progress["cursor"], "path": str(path)})
+            if switching_crops:
+                record({"event": "enable_guided_crops", "cursor": progress["cursor"], "step": progress["step"]})
+                print(f"[startup] Switching to reference-first crop sampling at cursor {progress['cursor']}", flush=True)
 
         primary(resume_log)
     else:
@@ -1080,6 +1108,8 @@ def main():
     if args.epochs:
         cfg["train"]["max_epochs"] = args.epochs
     cfg["stage4"].update(source_views=args.source_views, crops_per_scene=args.crops_per_scene, val_crops=args.val_crops)
+    if args.guided_crops:
+        cfg["stage4"]["guided_crops"] = True
     distributed = (args.distributed or int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.precision != "auto"
                    or args.profile_updates or args.gpu_render_coverage or args.disable_activation_checkpointing
                    or args.all_scenes or args.accumulate_steps or args.preflight_only or args.dataset_fingerprint

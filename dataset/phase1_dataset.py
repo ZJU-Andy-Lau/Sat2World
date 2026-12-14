@@ -65,7 +65,8 @@ def pixel_perturbation(rng: np.random.Generator, maximum: float) -> tuple[torch.
     return affine, float((control @ (affine - identity)[:2].T).norm(dim=1).max())
 
 
-@lru_cache(maxsize=96)
+# Keep the small CPU coefficient tables across epochs on a full JAX split.
+@lru_cache(maxsize=8192)
 def cached_rpc(path):
     return read_rpc_file(path)
 

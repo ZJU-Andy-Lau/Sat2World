@@ -21,6 +21,8 @@ from scripts.stage4_3dgs import _reuse_stage4_data
 PHASES = (
     (enu_epoch_dataset, "_prepare_epoch_scene", "scene_footprint"),
     (enu_epoch_dataset.EpochENUSampler, "_sample_crop", "crop_search_other"),
+    (enu_epoch_dataset.EpochENUSampler, "_guided_crop", "guided_search"),
+    (enu_epoch_dataset, "_footprint", "footprint_projection"),
     (enu_epoch_dataset, "_sample_overlapping_windows", "overlap_check"),
     (phase1_dataset, "read_rpc_file", "read_rpc"),
     (RPCModelParameterTorch, "Calculate_Inverse_RPC", "legacy_inverse_rpc"),
@@ -71,6 +73,8 @@ def main():
     parser.add_argument("run", type=Path, help="An existing stage-four all-scenes work directory")
     parser.add_argument("--cursor", type=int, nargs="+", required=True, help="One-based cursor values from batch logs")
     parser.add_argument("--repeats", type=int, default=2, help="Replays using the same sampler in this process")
+    parser.add_argument("--guided-crops", action=argparse.BooleanOptionalAction, default=None,
+                        help="Override the run's training crop strategy for this replay")
     parser.add_argument("--threads", type=int, default=2, help="PyTorch CPU threads used during a replay")
     parser.add_argument("--data-index-cache", type=Path, default=Path("work_dirs/enu_data_index"))
     args = parser.parse_args()
@@ -87,6 +91,8 @@ def main():
                               dataset_fingerprint=None)
     torch.set_num_threads(args.threads)
     sampler, _, _ = _reuse_stage4_data(request, cfg, manifest_path)
+    guided = stage4.get("guided_crops", False) if args.guided_crops is None else args.guided_crops
+    sampler.config = {**sampler.config, "guided_crops": guided}
     sampler.defer_coverage = environment.get("performance", {}).get("gpu_render_coverage", False)
     samples = SceneSamples(sampler, cfg["seed"], paired=False)
     timing = PhaseTimes()
@@ -109,7 +115,8 @@ def main():
                 metadata = sample["metadata"]
                 row = {
                     "cursor": cursor, "replay": turn, "scene": metadata["scene"],
-                    "views": metadata["view_ids"], "total_seconds": round(elapsed, 4),
+                    "views": metadata["view_ids"], "crop_search": metadata.get("crop_search", "legacy"),
+                    "footprint_iou": metadata.get("footprint_iou"), "iou_lower_bound": metadata.get("crop_iou_lower_bound"), "total_seconds": round(elapsed, 4),
                     "phase_seconds": {key: round(value, 4) for key, value in timing.seconds.most_common()},
                     "calls": dict(timing.calls), "other_seconds": round(elapsed - sum(timing.seconds.values()), 4),
                 }

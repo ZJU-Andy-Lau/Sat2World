@@ -432,6 +432,57 @@ class ENUGeometryTest(unittest.TestCase):
                 for old, new in zip(reference, cached, strict=True):
                     torch.testing.assert_close(old, new, rtol=0, atol=0)
 
+    def test_compact_cpu_rpc_jacobian_matches_explicit_cubic_derivatives(self):
+        from geometry.enu_rpc import _basis, _evaluate
+
+        generator = torch.Generator().manual_seed(194)
+        xyz = torch.randn((13, 5, 3), dtype=torch.double, generator=generator)
+        coef = .01 * torch.randn((2, 2, 20), dtype=torch.double, generator=generator)
+        coef[:, 1, 0] += 1
+        value, valid, jacobian = _evaluate(xyz, coef, derivatives=True)
+        basis, gradient = _basis(xyz, derivatives=True)
+        num, den = coef.unbind(1)
+        divisor = basis @ den.T
+        expected = (basis @ num.T) / divisor
+        self.assertTrue(valid.all())
+        torch.testing.assert_close(value, expected)
+        torch.testing.assert_close(jacobian, (num @ gradient - expected[..., None] * (den @ gradient))
+                                   / divisor[..., None], rtol=1e-12, atol=1e-12)
+
+    def test_guided_crop_skips_incompatible_views_at_same_reference_height(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from shapely.geometry import box
+        from dataset import enu_epoch_dataset as crops
+
+        # Two families of incompatible footprints. Each has exactly four compatible views.
+        candidates = [SimpleNamespace(view_id=i, full_hw=(800, 800)) for i in range(8)]
+        regions = {v.view_id: box(0, 0, 1, 1) for v in candidates}
+        sampler = crops.EpochENUSampler.__new__(crops.EpochENUSampler)
+        sampler.config = {"min_footprint_iou": .8, "crop_jitter_px": 16}
+        window = (144, 144, 512, 512)
+        ground = Mock(return_value=(SimpleNamespace(origin=torch.zeros(3)), 42., 1000))
+
+        def shape(view, crop, _frame):
+            r, c, h, w = crop
+            scale = 1 + (view.view_id % 2)
+            return box(c * scale, r, (c + w) * scale, r + h)
+
+        with patch.object(crops, "_window_at_anchor", return_value=window), patch.object(
+            crops, "_footprint", side_effect=shape
+        ), patch.object(sampler, "_finish_crop", side_effect=lambda *args: args):
+            def draw():
+                result = sampler._guided_crop(None, candidates, regions, 40., [4], 3, [42, 13], ground)
+                views, windows, actual, radius, bound = result[6:11]
+                self.assertEqual(windows[0], window)
+                self.assertEqual(len({v.view_id for v in views}), 4)
+                self.assertEqual(len({v.view_id % 2 for v in views}), 1)
+                self.assertGreater(radius, 0)
+                self.assertGreaterEqual(min(actual, bound), .8)
+                return [v.view_id for v in views], windows
+            self.assertEqual(draw(), draw())
+            self.assertEqual(ground.call_count, 2)
+
     def test_crop_origin_ranges_guarantee_joint_overlap_for_every_integer_window(self):
         from itertools import product
         from types import SimpleNamespace

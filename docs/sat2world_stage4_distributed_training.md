@@ -125,6 +125,21 @@ export MAX_JOBS=2
 
 两个开关兼容同配置的现有 `last.pt`。比较两种执行策略时使用独立目录中的相同断点，以保证样本和更新位置一致。阶段四仍按配置联合训练几何，并保留 512 全密度、融合和单源渲染监督。
 
+## 单卡与多卡的裁切搜索加速
+
+当 `events.jsonl` 显示输入等待占主导，且 CPU 回放中一次裁块触发几十至数百次 `read_reference_dsm` 和 `overlap_check` 时，可在训练命令中添加 `--guided-crops`。它也适用于直接用 Python 启动的单卡全场景训练。原有断点可以显式开启一次。程序保留优化器、调度器、随机状态和游标，将切换位置写入 `enable_guided_crops` 事件。从新保存的断点恢复时自动沿用此策略。
+
+新策略先按种子抽取组大小、参考视图、参考窗以及其余视图的尝试顺序。在固定参考窗的地面高程与 ENU 下逐张投影候选。随着视图增加，公共交集只会缩小，并集只会增大，因此某张视图加入后使联合 IoU 低于阈值时，可以跳过它。达到目标数量后，仍需认证各视图随机裁切范围的联合 IoU 下界，并复核实际裁切的联合 IoU。每种大小最多探索八个随机参考视图，全部失败后使用原完整搜索。新的候选优先级会改变同一游标选到的视图和窗口。验证集继续使用原策略。
+
+在已有工作目录上分别执行两次回放即可比较，整个过程只读。例如：
+
+```bash
+python -m scripts.profile_stage4_data "$RUN" --cursor 52 65 --repeats 2 --no-guided-crops
+python -m scripts.profile_stage4_data "$RUN" --cursor 52 65 --repeats 2 --guided-crops
+```
+
+对照 `total_seconds`、参考 DSM 读取次数、`footprint_projection` 调用数、实际 IoU 和下界。`crop_search` 表示最终使用的搜索策略。`footprint_projection` 单独计时后，`overlap_check` 只含其余独占时间。第一次回放还包含当前进程首次读取场景 RPC 的开销。端到端吞吐用 `python scripts/diagnose_stage4_events.py "$RUN" --last 50` 的 `wall_crops_per_second` 和 `max_input_wait_seconds` 评估。新运行的环境文件会记录实际 worker 数。
+
 ## 本地验收范围
 
 - 两进程 CPU/Gloo 对阶段四 DDP 更新做数值验证，包括梯度累积、尾批补位、部分裁块失效和全组空裁块。与串行使用同样有效场景的更新结果逐项比较通过。原阶段三的信号中断、模型和优化器精确恢复测试也继续通过。

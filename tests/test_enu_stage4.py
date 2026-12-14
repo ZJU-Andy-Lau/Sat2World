@@ -36,6 +36,25 @@ class Stage4Test(unittest.TestCase):
         with patch("sys.argv", [*command, "--mode", "frozen"]):
             self.assertEqual(parse_args().mode, "frozen")
 
+    def test_guided_resume_only_allows_the_explicit_sampler_change(self):
+        from scripts.stage4_3dgs import _validate_training_source
+        cfg = {"model": {}, "geometry": {}, "data": dict(fine_ray_grid=64, ray_up_m=[0], fit={}),
+               "stage4": {"mode": "frozen"}, "train": {"accumulate_steps": 8}}
+        identity = {"weight_sha256": "omega", "omega_commit": "revision", "data_manifest_sha256": "dataset"}
+        state = {"phase": "enu_stage4_gaussians_v1", "config": deepcopy(cfg), "immutable": identity}
+        cfg["stage4"]["guided_crops"] = True
+        self.assertTrue(_validate_training_source(state, cfg, identity, True, True))
+        with self.assertRaises(ValueError):
+            _validate_training_source(state, cfg, {**identity, "data_manifest_sha256": "other"}, True, True)
+        cfg["train"]["accumulate_steps"] = 4
+        with self.assertRaises(ValueError):
+            _validate_training_source(state, cfg, identity, True, True)
+        cfg["train"]["accumulate_steps"] = 8
+        state["config"]["stage4"]["guided_crops"] = True
+        del cfg["stage4"]["guided_crops"]
+        self.assertFalse(_validate_training_source(state, cfg, identity, True, False))
+        self.assertTrue(cfg["stage4"]["guided_crops"])
+
     def test_tensorboard_keeps_only_primary_stage_four_scalars(self):
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
