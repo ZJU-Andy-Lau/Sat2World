@@ -13,7 +13,7 @@ from unittest.mock import patch
 import torch
 
 from dataset import enu_dataset, enu_epoch_dataset, enu_stage4_dataset, phase1_dataset
-from engine.enu_ddp import SceneSamples
+from engine.enu_ddp import SceneSamples, _scene_loader
 from geometry.rpc import RPCModelParameterTorch
 from scripts.stage4_3dgs import _reuse_stage4_data
 
@@ -68,6 +68,40 @@ class PhaseTimes:
         self.calls.clear()
 
 
+def profile_loader(samples, cursors, workers, repeats):
+    """Time the production ordered producer with a consumer that requests data immediately."""
+    class TimedSamples:
+        def __getitem__(self, position):
+            start = perf_counter()
+            sample = samples[position]
+            meta = sample["metadata"]
+            row = {"cursor": position + 1, "scene": meta["scene"], "views": meta["view_ids"],
+                   "crop_search": meta.get("crop_search", "legacy")}
+            if "crop_failure" in sample:
+                row["crop_failure"] = sample["crop_failure"]
+            row["prepare_seconds"] = round(perf_counter() - start, 4)
+            # Keep the actual payload in the prefetch queue, just like the trainer.
+            return row, sample
+
+    positions = [cursor - 1 for cursor in cursors]
+    for replay in range(1, repeats + 1):
+        start = perf_counter()
+        rows = []
+        with _scene_loader(TimedSamples(), positions, workers) as data:
+            for _ in positions:
+                requested = perf_counter()
+                row, sample = next(data)
+                row["consumer_wait_seconds"] = round(perf_counter() - requested, 4)
+                rows.append(row)
+                del sample
+        elapsed = perf_counter() - start
+        failures = sum("crop_failure" in row for row in rows)
+        print(json.dumps({"replay": replay, "workers": workers, "samples": len(rows),
+                          "failures": failures, "wall_seconds": round(elapsed, 4),
+                          "valid_crops_per_second": round((len(rows) - failures) / elapsed, 4),
+                          "crops": rows}, separators=(",", ":")), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path, help="An existing stage-four all-scenes work directory")
@@ -76,10 +110,14 @@ def main():
     parser.add_argument("--guided-crops", action=argparse.BooleanOptionalAction, default=None,
                         help="Override the run's training crop strategy for this replay")
     parser.add_argument("--threads", type=int, default=2, help="PyTorch CPU threads used during a replay")
+    parser.add_argument("--workers", type=int, help="Benchmark the training prefetcher with N workers (0 is serial)")
     parser.add_argument("--data-index-cache", type=Path, default=Path("work_dirs/enu_data_index"))
     args = parser.parse_args()
     if min(*args.cursor, args.repeats, args.threads) < 1:
         parser.error("cursor, repeats and threads must be positive")
+
+    if args.workers is not None and args.workers < 0:
+        parser.error("workers must be nonnegative")
 
     manifest_path = args.run / "data_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -95,6 +133,9 @@ def main():
     sampler.config = {**sampler.config, "guided_crops": guided}
     sampler.defer_coverage = environment.get("performance", {}).get("gpu_render_coverage", False)
     samples = SceneSamples(sampler, cfg["seed"], paired=False)
+    if args.workers is not None:
+        profile_loader(samples, args.cursor, args.workers, args.repeats)
+        return
     timing = PhaseTimes()
 
     with ExitStack() as stack:
