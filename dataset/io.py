@@ -553,13 +553,21 @@ def _read_tif_with_tifffile(path: str) -> tuple[np.ndarray, Optional[float]]:
     return arr, nodata
 
 
-def _read_rasterio_window(dataset, window):
+def _rasterio_mask(dataset, window):
+    try:
+        return dataset.dataset_mask(window=window) > 0
+    except OSError:
+        return None
+
+
+def _read_rasterio_window(dataset, window, include_mask):
     from rasterio.windows import Window
 
-    if window is None:
-        return dataset.read(), dataset.nodata
-    top, left, height, width = _normalize_window(window, int(dataset.height), int(dataset.width))
-    return dataset.read(window=Window(left, top, width, height)), dataset.nodata
+    if window is not None:
+        top, left, height, width = _normalize_window(window, int(dataset.height), int(dataset.width))
+        window = Window(left, top, width, height)
+    arr = dataset.read(window=window)
+    return arr, dataset.nodata, _rasterio_mask(dataset, window) if include_mask else None
 
 
 @contextmanager
@@ -581,15 +589,15 @@ def height_tif_handles():
 
 
 def _read_tif(path: str, window: tuple[int, int, int, int] | None = None, *,
-              raster=None) -> tuple[np.ndarray, Optional[float]]:
+              raster=None, include_mask=False) -> tuple[np.ndarray, Optional[float], Optional[np.ndarray]]:
     """按优先级读取 tif：rasterio -> tifffile。"""
     try:
         if raster is not None:
-            return _read_rasterio_window(raster, window)
+            return _read_rasterio_window(raster, window, include_mask)
         import rasterio
 
         with rasterio.open(path) as ds:
-            return _read_rasterio_window(ds, window)
+            return _read_rasterio_window(ds, window, include_mask)
     except Exception as e:
         if not isinstance(e, ImportError):
             print(f"use rasterio error:{e}")
@@ -599,7 +607,19 @@ def _read_tif(path: str, window: tuple[int, int, int, int] | None = None, *,
                 arr_chw = _to_chw(arr)
                 top, left, h, w = _normalize_window(window, int(arr_chw.shape[1]), int(arr_chw.shape[2]))
                 arr = arr_chw[:, top : top + h, left : left + w]
-            return arr, nodata
+            mask = None
+            if include_mask:
+                # If only the pixel reader failed, rasterio may still supply a dataset mask.
+                try:
+                    import rasterio
+                    from rasterio.windows import Window
+
+                    with rasterio.open(path) as ds:
+                        crop = Window(left, top, w, h) if window is not None else None
+                        mask = _rasterio_mask(ds, crop)
+                except (ImportError, OSError):
+                    pass
+            return arr, nodata, mask
         except Exception as ee:
             raise ValueError(f"loading image:{path} error: {ee}")
 
@@ -634,7 +654,7 @@ def read_image_tif(
     返回:
         image: torch.float32, [3,H,W]。
     """
-    arr, nodata = _read_tif(path, window=window)
+    arr, nodata, mask = _read_tif(path, window=window, include_mask=return_valid_mask)
     arr = _to_chw(arr)
 
     if arr.shape[0] == 1:
@@ -648,15 +668,8 @@ def read_image_tif(
         valid = np.isfinite(arr).all(axis=0)
         if nodata is not None and not np.isnan(nodata):
             valid &= ~(arr == nodata).all(axis=0)
-        try:
-            import rasterio
-            from rasterio.windows import Window
-
-            with rasterio.open(path) as ds:
-                mask_window = None if window is None else Window(window[1], window[0], window[3], window[2])
-                valid &= ds.dataset_mask(window=mask_window) > 0
-        except (ImportError, OSError):
-            pass
+        if mask is not None:
+            valid &= mask
         arr = np.where(valid[None], arr, 0)
 
     if image_scale_mode == "dtype":
@@ -691,7 +704,7 @@ def read_height_tif(path: str, *, window: tuple[int, int, int, int] | None = Non
                 对 NaN/Inf/nodata 无效位置使用“有效像素平均高程”填充。
         valid_mask: float32, [1,H,W]，有效为1，无效为0（后续 loss 可据此屏蔽）。
     """
-    arr, nodata = _read_tif(path, window=window, raster=raster)
+    arr, nodata, _ = _read_tif(path, window=window, raster=raster)
     arr = _to_chw(arr)
 
     # 若多通道高程，按约定使用第一个通道。

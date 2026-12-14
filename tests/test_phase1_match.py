@@ -87,6 +87,30 @@ class Phase1GeometryTest(unittest.TestCase):
             self.assertTrue(bool(image_valid[3, 2]))
             self.assertFalse(bool(height_valid[0, 3, 2]))
 
+    @unittest.skipUnless(importlib.util.find_spec("rasterio"), "optional TIFF reader unavailable")
+    def test_native_rgb_window_and_dataset_mask_share_open(self):
+        from unittest.mock import patch
+        import rasterio
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "masked.tif"
+            pixels = np.arange(3 * 24 * 32, dtype=np.uint16).reshape(3, 24, 32) + 1
+            pixels[:, 6, 11] = 0
+            mask = np.full((24, 32), 255, dtype=np.uint8)
+            mask[7, 12] = 0
+            with rasterio.open(path, "w", driver="GTiff", width=32, height=24, count=3,
+                               dtype="uint16", nodata=0) as dst:
+                dst.write(pixels)
+                dst.write_mask(mask)
+            for window, region in ((None, np.s_[:, :]), ((4, 9, 12, 16), np.s_[4:16, 9:25])):
+                with patch.object(rasterio, "open", wraps=rasterio.open) as opened:
+                    rgb, valid = read_image_tif(path, window=window, return_valid_mask=True)
+                    opened.assert_called_once_with(path)
+                expected = torch.from_numpy(pixels[:, region[0], region[1]].astype(np.float32)) / 65535
+                usable = torch.from_numpy(mask[region] > 0) & expected.any(dim=0)
+                torch.testing.assert_close(valid, usable)
+                torch.testing.assert_close(rgb, expected * usable, rtol=0, atol=0)
+
     def test_three_state_truth(self):
         rpc = linear_rpc()
         source = crop_transform((0, 0, 512, 512))
