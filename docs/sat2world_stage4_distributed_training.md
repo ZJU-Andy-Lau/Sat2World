@@ -45,6 +45,12 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 
 可从本机使用 SSH 将服务器 6010 端口转发到本地，然后访问 `http://127.0.0.1:6010`。
 
+## 只训练高斯头
+
+在阶段四训练命令上追加 `--gaussian-head-only`。它等价于 `--mode frozen` 和 YAML 中的 `stage4.mode: frozen`。Ω、LoRA、匹配头、射线融合、仿射头，以及高程和三维点预测全部冻结。模型仍用冻结的几何权重计算高斯中心和多视特征。融合和单源渲染损失只更新当前配置使用的高斯属性头。
+
+从联合训练切换时，用新的 `--work-dir`，并通过 `--init-from` 指定阶段三或阶段四的 checkpoint。若开启独立验证和几何选模，从阶段四初始化仍需提供对应的阶段三 `--geometry-reference`。对已经用冻结模式开启的运行，可用原配置和 `--auto-resume` 续训。
+
 ## 更新耗时与日志写入
 
 终端 `dt` 统计一次更新到报告归集结束。JSONL 更新记录中的 `wall_seconds` 统计相邻两次报告间的墙钟间隔，包含上一更新随后的日志、预览归档或保存等等待。`previous_jsonl_seconds`、`previous_console_seconds`、`previous_tensorboard_seconds` 和 `previous_checkpoint_seconds` 记录上一更新对应的写入环节。未保存时 checkpoint 项为零。

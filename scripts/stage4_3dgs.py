@@ -63,7 +63,10 @@ def parse_args():
                         help="With --preflight-only, save a prepared dataset. During training, reuse that fixed snapshot.")
     parser.add_argument("--reuse-data-manifest", type=Path,
                         help="Reuse a completed stage-four data_manifest.json and its TIFF index for unchanged data")
-    parser.add_argument("--mode", choices=("frozen", "joint", "shared"))
+    training_mode = parser.add_mutually_exclusive_group()
+    training_mode.add_argument("--mode", choices=("frozen", "joint", "shared"))
+    training_mode.add_argument("--gaussian-head-only", dest="mode", action="store_const", const="frozen",
+                               help="Freeze the stage-three model and train only the Gaussian heads")
     parser.add_argument("--protocol", choices=("heldout", "same_group"))
     parser.add_argument("--projection", choices=("pinhole", "affine", "rpc"))
     parser.add_argument("--center", choices=("final", "rpc"))

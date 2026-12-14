@@ -22,11 +22,20 @@ from model.enu_stage4_gaussians import (ENUGaussianModel, LocalGaussianDecoder, 
 from model.enu_stage3_reconstruction import ENUStage3Reconstructor
 from render.enu_gaussian_io import export_field, load_render_export
 from render.enu_gaussians import UnusableRender, fit_render_camera, given_pinhole, low_angle_camera, render_gaussians
-from scripts.stage4_3dgs import _stage4_data, clip_training_gradients
+from scripts.stage4_3dgs import _stage4_data, clip_training_gradients, parse_args
 from test_enu_pipeline import linear_rpc
 
 
 class Stage4Test(unittest.TestCase):
+    def test_gaussian_head_only_uses_existing_frozen_mode(self):
+        command = ["stage4_3dgs", "--data-root", "data", "--work-dir", "run"]
+        with patch("sys.argv", command):
+            self.assertIsNone(parse_args().mode)
+        with patch("sys.argv", [*command, "--gaussian-head-only"]):
+            self.assertEqual(parse_args().mode, "frozen")
+        with patch("sys.argv", [*command, "--mode", "frozen"]):
+            self.assertEqual(parse_args().mode, "frozen")
+
     def test_tensorboard_keeps_only_primary_stage_four_scalars(self):
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
