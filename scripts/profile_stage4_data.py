@@ -92,6 +92,12 @@ def main():
     timing = PhaseTimes()
 
     with ExitStack() as stack:
+        try:
+            import rasterio
+        except ImportError:
+            pass
+        else:
+            stack.enter_context(patch.object(rasterio, "open", timing.measure(rasterio.open, "raster_open")))
         for module, name, label in PHASES:
             stack.enter_context(patch.object(module, name, timing.measure(getattr(module, name), label)))
         for turn in range(1, args.repeats + 1):

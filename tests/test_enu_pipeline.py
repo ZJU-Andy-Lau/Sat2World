@@ -398,6 +398,40 @@ class ENUGeometryTest(unittest.TestCase):
         self.assertAlmostEqual(footprint_iou(footprints), 9.4**2/112., places=12)
         self.assertLess(footprint_iou(footprints), .8)
 
+    def test_reference_dsm_windows_reuse_raster_without_changing_values(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import numpy as np
+
+        try:
+            import rasterio
+        except ImportError:
+            self.skipTest("rasterio is unavailable")
+
+        from dataset.io import height_tif_handles, read_height_tif
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "reference.tif"
+            values = np.arange(24 * 24, dtype=np.float32).reshape(24, 24)
+            values[2, 2], values[5, 9] = -9999., np.nan
+            with rasterio.open(path, "w", driver="GTiff", width=24, height=24, count=1, dtype="float32",
+                               transform=rasterio.transform.from_origin(5, 10, 1, 1), nodata=-9999.) as dataset:
+                dataset.write(values, 1)
+            windows = ((0, 0, 10, 10), (2, 3, 10, 10), (0, 0, 10, 10))
+            expected = [read_height_tif(path, window=window) for window in windows]
+
+            with patch.object(rasterio, "open", wraps=rasterio.open) as open_raster:
+                with height_tif_handles() as open_height:
+                    handle = open_height(path)
+                    actual = [read_height_tif(path, window=window, raster=open_height(path)) for window in windows]
+                    open_raster.assert_called_once_with(path)
+                self.assertTrue(handle.closed)
+            for reference, cached in zip(expected, actual, strict=True):
+                for old, new in zip(reference, cached, strict=True):
+                    torch.testing.assert_close(old, new, rtol=0, atol=0)
+
     def test_crop_origin_ranges_guarantee_joint_overlap_for_every_integer_window(self):
         from itertools import product
         from types import SimpleNamespace

@@ -15,6 +15,7 @@ import re
 import json
 import time
 from hashlib import sha256
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -552,21 +553,43 @@ def _read_tif_with_tifffile(path: str) -> tuple[np.ndarray, Optional[float]]:
     return arr, nodata
 
 
-def _read_tif(path: str, window: tuple[int, int, int, int] | None = None) -> tuple[np.ndarray, Optional[float]]:
+def _read_rasterio_window(dataset, window):
+    from rasterio.windows import Window
+
+    if window is None:
+        return dataset.read(), dataset.nodata
+    top, left, height, width = _normalize_window(window, int(dataset.height), int(dataset.width))
+    return dataset.read(window=Window(left, top, width, height)), dataset.nodata
+
+
+@contextmanager
+def height_tif_handles():
+    """Keep search-local rasterio handles open so overlapping reads share GDAL blocks."""
+    with ExitStack() as stack:
+        handles = {}
+
+        def open_height(path):
+            if path not in handles:
+                try:
+                    import rasterio
+                    handles[path] = stack.enter_context(rasterio.open(path))
+                except (ImportError, OSError, ValueError):
+                    handles[path] = None
+            return handles[path]
+
+        yield open_height
+
+
+def _read_tif(path: str, window: tuple[int, int, int, int] | None = None, *,
+              raster=None) -> tuple[np.ndarray, Optional[float]]:
     """按优先级读取 tif：rasterio -> tifffile。"""
     try:
+        if raster is not None:
+            return _read_rasterio_window(raster, window)
         import rasterio
-        from rasterio.windows import Window
 
         with rasterio.open(path) as ds:
-            if window is None:
-                arr = ds.read()
-            else:
-                top, left, h, w = _normalize_window(window, int(ds.height), int(ds.width))
-                win = Window(col_off=left, row_off=top, width=w, height=h)
-                arr = ds.read(window=win)
-            nodata = ds.nodata
-        return arr, nodata
+            return _read_rasterio_window(ds, window)
     except Exception as e:
         if not isinstance(e, ImportError):
             print(f"use rasterio error:{e}")
@@ -656,7 +679,8 @@ def read_image_tif(
     return image
 
 
-def read_height_tif(path: str, *, window: tuple[int, int, int, int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+def read_height_tif(path: str, *, window: tuple[int, int, int, int] | None = None,
+                    raster=None) -> tuple[torch.Tensor, torch.Tensor]:
     """读取高程 tif，返回高程与有效掩码。
 
     参数:
@@ -667,7 +691,7 @@ def read_height_tif(path: str, *, window: tuple[int, int, int, int] | None = Non
                 对 NaN/Inf/nodata 无效位置使用“有效像素平均高程”填充。
         valid_mask: float32, [1,H,W]，有效为1，无效为0（后续 loss 可据此屏蔽）。
     """
-    arr, nodata = _read_tif(path, window=window)
+    arr, nodata = _read_tif(path, window=window, raster=raster)
     arr = _to_chw(arr)
 
     # 若多通道高程，按约定使用第一个通道。

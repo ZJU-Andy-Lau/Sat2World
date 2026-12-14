@@ -1,6 +1,7 @@
 """Regenerate overlapping, crop-local ENU samples for each training epoch."""
 
 from dataclasses import replace
+from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
 from dataset.enu_dataset import _crop_sample, _file_digest, _variant, augment_enu_training_sample
-from dataset.io import read_height_tif, scan_dataset_root
+from dataset.io import height_tif_handles, read_height_tif, scan_dataset_root
 from dataset.phase1_dataset import UnusableCrop, _height_center, cached_rpc, discover_root, split_scenes
 from geometry.enu_rpc import CropCamera, ENUFrame, RPCFitError, fit_enu_rpc, legacy_at_up
 from geometry.enu_similarity import augment_enu_coordinates, sample_enu_similarity
@@ -248,6 +249,20 @@ class EpochENUSampler:
         return base
 
     def _sample_crop(self, epoch, slot, *, retry=0):
+        with height_tif_handles() as open_height:
+            @lru_cache(maxsize=256)
+            def reference_frame(reference, window):
+                path = reference.height_path
+                elevation, valid = read_height_tif(path, window=window, raster=open_height(path))
+                ground_height, ground_support = _ground_height(
+                    elevation, valid, self.ground_height_quantile, self.config["elevation_offset_m"],
+                )
+                origin = _reference_origin(reference, window, ground_height)
+                return ENUFrame.at(origin), ground_height, ground_support
+
+            return self._search_crop(epoch, slot, retry, reference_frame)
+
+    def _search_crop(self, epoch, slot, retry, reference_frame):
         # Rotate extra slots when the training budget does not divide by the number of merged scenes.
         offset = epoch*self.count if self.config.get("merge_val_into_train") else 0
         scene, candidates, height, regions, sizes = self._scene_at((slot+offset) % len(self.scenes))
@@ -280,12 +295,7 @@ class EpochENUSampler:
                                 proposal = _propose_ground_anchor(region, height, rng)
                             # Establish the reference before checking any target origin ranges.
                             reference_window = _window_at_anchor(reference, proposal)
-                            elevation, valid = read_height_tif(reference.height_path, window=reference_window)
-                            ground_height, ground_support = _ground_height(
-                                elevation, valid, self.ground_height_quantile, self.config["elevation_offset_m"],
-                            )
-                            origin = _reference_origin(reference, reference_window, ground_height)
-                            frame = ENUFrame.at(origin)
+                            frame, ground_height, ground_support = reference_frame(reference, reference_window)
                             windows, iou, radius, bound = _sample_overlapping_windows(
                                 views, reference_window, frame, jitter, threshold, rng,
                             )
