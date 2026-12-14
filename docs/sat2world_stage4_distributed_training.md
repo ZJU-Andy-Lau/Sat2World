@@ -113,7 +113,8 @@ export MAX_JOBS=2
 在原训练命令上追加 `--profile-updates 12`，记录启动或续训后的前 12 次更新尝试。每个场景的分段用时写入 `events.jsonl` 的 `compute_profile_seconds`，每个更新记录各段最大值 `compute_profile_max_seconds`。常规更新还记录 `wall_seconds`、`max_input_wait_seconds`、`report_sync_seconds` 以及上一轮的保存耗时。对比第一轮之后的墙钟时间，避免把首批预览和断点保存算进普通更新。
 
 - `transfer` 是本批模型输入与监督的设备传输耗时。CPU 样本等待单独记录。
-- `forward` 包括几何前向、几何损失、512 RPC 表面构造、融合及单源渲染。局部计时包含在该总耗时内，各项的跨卡最大值可能来自不同 rank。
+- `forward` 统计 DDP 前向调用的总耗时，`objective_forward` 统计进入模型封装后的完整目标函数用时。同一 rank 上两者的差值有助于估计 DDP 包装和额外输入搬运的耗时。
+- 几何前向、几何损失、512 RPC 表面构造、融合及单源渲染都包含在 `objective_forward` 内。不同环节的跨卡最大值可能来自不同 rank。
 - `backward_ddp` 同时包含反向计算和 DDP 梯度同步。用各 rank 的明细可以查看是否有慢 rank。
 - 计时时会主动同步 CUDA。用该模式定位瓶颈，测正式吞吐时关闭它。阶段四 TensorBoard 继续使用原有的五项标量和图像。
 

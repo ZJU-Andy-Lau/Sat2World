@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from engine import enu_ddp
 from engine.checkpoint import restore_rng_state
 from engine.enu_ddp import (SceneCursors, check_single_node, grad_scaler, primary_result,
                             train_distributed, truncate_event_log)
@@ -162,12 +163,28 @@ def _stage4_worker(rank, location):
 
     def synthetic(model, inputs, labels, sample, cfg, *, update, preview, generator, diagnostics):
         diagnostics["render_support"] = 512
+        if "compute_profile_seconds" in sample:
+            sample["compute_profile_seconds"]["geometry_forward"] = .125
         index = sample["metadata"]["cursor"]
         return _loss(model, index, .25), {"render_valid": 1., "gaussians": 1048576, "psnr": 19+index,
                                          "render_loss": .1, "cross_view_psnr": 17.}, {} if preview else None
 
+    wrap = enu_ddp._wrap
+
+    def copy_profile(forward, args):
+        inputs, labels, sample, *remaining = args
+        if "compute_profile_seconds" in sample:
+            sample = {**sample, "compute_profile_seconds": dict(sample["compute_profile_seconds"])}
+        return inputs, labels, sample, *remaining
+
+    def wrap_with_copied_input(forward, device):
+        # CPU DDP does not move inputs. Emulate the CUDA DDP dictionary copy.
+        forward.register_forward_pre_hook(copy_profile)
+        return wrap(forward, device)
+
     try:
-        with patch("loss.enu_stage4_objective.stage4_objective", synthetic):
+        with (patch("loss.enu_stage4_objective.stage4_objective", synthetic),
+              patch.object(enu_ddp, "_wrap", wrap_with_copied_input)):
             train_distributed(
                 model, _Stage4Scenes(), optimizer, scheduler, cfg, device, progress, 4,
                 objective=distributed_stage4_objective, to_device=lambda sample, device: ({}, []),
@@ -176,7 +193,7 @@ def _stage4_worker(rank, location):
                 scaler=grad_scaler("fp32"), workers=1, monitor=Monitor() if rank == 0 else None,
                 clip_gradients=lambda: float(torch.nn.utils.clip_grad_norm_(model.parameters(), 100.)),
                 render_preview=lambda *unused, **kwargs: None, validation_interval=2,
-                validation=lambda: validation_steps.append(progress["step"]),
+                validation=lambda: validation_steps.append(progress["step"]), profile_updates=2,
             )
         assert (progress["step"], progress["cursor"]) == (3, 14)
         if rank == 0:
@@ -208,6 +225,13 @@ class DistributedENUTest(unittest.TestCase):
             self.assertEqual(sum(r.get("status") == "no_loss" for r in records), len(_EMPTY_CROPS))
             self.assertEqual([r["gaussians"]["render_valid"] for r in records if r["event"] == "update"],
                              [.75, 1/3, 1/3])
+            timed = [r for r in records if "compute_profile_max_seconds" in r]
+            self.assertEqual([r["step"] for r in timed], [1, 2])
+            for row in timed:
+                profile = row["compute_profile_max_seconds"]
+                self.assertEqual(profile["geometry_forward"], .125)
+                self.assertIn("objective_forward", profile)
+                self.assertIn("backward_ddp", profile)
 
     def test_bad_config_is_reported_before_any_distributed_initialization(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:

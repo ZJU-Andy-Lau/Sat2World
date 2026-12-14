@@ -158,9 +158,12 @@ class ObjectiveForward(torch.nn.Module):
         self.model, self.objective, self.cfg = model, objective, cfg
 
     def forward(self, inputs, labels, sample, generator, export, update):
-        loss, components, supports, stats, examples, extra = self.objective(
-            self.model, inputs, labels, sample, self.cfg, generator=generator, export=export, update=update,
-        )
+        self.profile = sample.get("compute_profile_seconds")
+        device = next(self.model.parameters()).device if self.profile is not None else None
+        with profile_phase(self.profile, "objective_forward", device):
+            loss, components, supports, stats, examples, extra = self.objective(
+                self.model, inputs, labels, sample, self.cfg, generator=generator, export=export, update=update,
+            )
         self.report = ({key: value.detach() for key, value in components.items()}, supports, stats, examples, extra)
         return loss
 
@@ -433,6 +436,9 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                     with sync:
                         with profile_phase(profile, "forward", device), amp_context(device, precision):
                             loss = ddp(inputs, labels, sample, generator, preview, progress["step"])
+                        if profile is not None:
+                            # CUDA DDP copies nonempty dictionaries while moving inputs.
+                            profile.update(forward.profile)
                         with profile_phase(profile, "backward_ddp", device):
                             scaled = torch.nan_to_num(loss, nan=0., posinf=0., neginf=0.) * (world / count if active else 0.)
                             scaler.scale(scaled).backward()
