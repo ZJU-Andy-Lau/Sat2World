@@ -136,23 +136,32 @@ class Stage4Test(unittest.TestCase):
             reference_rgb = read_image_tif(rgb, window=window, return_valid_mask=True)
             reference_dsm = read_height_tif(dsm, window=window)
             reference_rpc = read_rpc_file(rpc)
-            output = Path(folder) / "packed.h5"
-            pack(root, output, tile=7)
-            archive = H5Data(output)
-            self.assertEqual(archive.scenes[0].views[0].full_hw, (22, 24))
-            view = archive.remap_scenes(archive.scenes)[0].views[0]
+            archives = []
+            for workers in (1, 3):
+                output = Path(folder) / f"packed_{workers}.h5"
+                pack(root, output, tile=7, workers=workers, include_sha256=True)
+                archives.append(H5Data(output))
+            streamed = Path(folder) / "streamed.h5"
+            with patch("scripts.pack_stage4_h5._MAX_PREFETCH_BYTES", 1):
+                pack(root, streamed, tile=7, workers=3, include_sha256=True)
+            archives.append(H5Data(streamed))
+            self.assertTrue(all(archive.fingerprints == archives[0].fingerprints for archive in archives))
             root.rename(Path(folder) / "offline")
-            torch.testing.assert_close(read_image_tif(view.image_path, window=window, return_valid_mask=True),
-                                       reference_rgb, rtol=0, atol=0)
-            torch.testing.assert_close(read_height_tif(view.height_path, window=window), reference_dsm, rtol=0, atol=0)
-            observed = vars(read_rpc_file(view.rpc_path))
-            for key, expected in vars(reference_rpc).items():
-                if torch.is_tensor(expected):
-                    torch.testing.assert_close(observed[key], expected, rtol=0, atol=0)
-                else:
-                    self.assertEqual(observed[key], expected)
-            with self.assertRaisesRegex(ValueError, "out of bounds"):
-                read_image_tif(view.image_path, window=(15, 15, 12, 16))
+            for archive in archives:
+                self.assertEqual(archive.scenes[0].views[0].full_hw, (22, 24))
+                view = archive.remap_scenes(archive.scenes)[0].views[0]
+                torch.testing.assert_close(read_image_tif(view.image_path, window=window, return_valid_mask=True),
+                                           reference_rgb, rtol=0, atol=0)
+                torch.testing.assert_close(read_height_tif(view.height_path, window=window), reference_dsm,
+                                           rtol=0, atol=0)
+                observed = vars(read_rpc_file(view.rpc_path))
+                for key, expected in vars(reference_rpc).items():
+                    if torch.is_tensor(expected):
+                        torch.testing.assert_close(observed[key], expected, rtol=0, atol=0)
+                    else:
+                        self.assertEqual(observed[key], expected)
+                with self.assertRaisesRegex(ValueError, "out of bounds"):
+                    read_image_tif(view.image_path, window=(15, 15, 12, 16))
 
     def test_local_mirror_preserves_fingerprints_and_raster_sidecars(self):
         from dataset.stage4_mirror import build_mirror, use_mirror

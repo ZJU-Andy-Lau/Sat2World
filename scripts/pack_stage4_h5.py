@@ -1,6 +1,8 @@
 """Package a Sat2World dataset root as one H5 archive of native, window-readable pixels."""
 
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import fcntl
 from hashlib import sha256
@@ -17,6 +19,8 @@ from dataset.h5_data import _h5py, _METADATA, _PATHS, _source_key, _VERSION
 from dataset.io import _scenes_to_manifest_dict, read_cached_scene_index, scan_dataset_root
 from dataset.phase1_dataset import discover_root
 
+
+_MAX_PREFETCH_BYTES = 128 * 1024**2
 
 class PackProgress:
     def __init__(self, total):
@@ -65,22 +69,33 @@ def _sha256(path):
     return digest.hexdigest()
 
 
+def _create_raster_datasets(group, shape, dtype, nodata, tile, compression, with_mask):
+    channels, height, width = shape
+    chunk = (min(tile, height), min(tile, width))
+    pixels = group.create_dataset("pixels", shape, dtype=dtype, chunks=(channels, *chunk), compression=compression)
+    if nodata is not None:
+        group.attrs["nodata"] = nodata
+    mask = (group.create_dataset("dataset_mask", (height, width), dtype=np.bool_, chunks=chunk, compression=compression)
+            if with_mask else None)
+    return pixels, mask
+
+
+def _check_raster_shape(raster, path, full_hw, with_mask):
+    actual = (int(raster.height), int(raster.width))
+    if with_mask and actual != full_hw:
+        raise ValueError(f"Raster shape disagrees with scene index for {path}: {actual} vs {full_hw}")
+    return int(raster.count), *actual
+
+
 def _pack_raster(group, path, full_hw, tile, compression, *, with_mask):
     import rasterio
     from rasterio.windows import Window
 
     with rasterio.open(path) as raster:
-        height, width = int(raster.height), int(raster.width)
-        if with_mask and (height, width) != full_hw:
-            raise ValueError(f"Raster shape disagrees with scene index for {path}: {(height, width)} vs {full_hw}")
-        chunk = (min(tile, height), min(tile, width))
-        pixels = group.create_dataset("pixels", (raster.count, height, width), dtype=raster.dtypes[0],
-                                      chunks=(raster.count, *chunk), compression=compression)
-        if raster.nodata is not None:
-            group.attrs["nodata"] = raster.nodata
-        mask = (group.create_dataset("dataset_mask", (height, width), dtype=np.bool_,
-                                     chunks=chunk, compression=compression)
-                if with_mask else None)
+        shape = _check_raster_shape(raster, path, full_hw, with_mask)
+        _, height, width = shape
+        pixels, mask = _create_raster_datasets(group, shape, raster.dtypes[0], raster.nodata,
+                                              tile, compression, with_mask)
         for top in range(0, height, tile):
             bottom = min(top + tile, height)
             window = Window(0, top, width, bottom - top)
@@ -89,7 +104,111 @@ def _pack_raster(group, path, full_hw, tile, compression, *, with_mask):
                 mask[top:bottom] = raster.dataset_mask(window=window) > 0
 
 
-def pack(root, output, *, scene_ids=None, tile=256, compression="lzf", index_cache=None, include_sha256=False):
+def _pack_file(handle, path, relative, full_hw, field, tile, compression, include_sha256):
+    stamp = _stat(path)
+    key = _source_key(relative)
+    if field == "rpc_path":
+        handle[key] = np.frombuffer(path.read_bytes(), dtype=np.uint8)
+    else:
+        _pack_raster(handle.create_group(key), path, full_hw, tile, compression, with_mask=field == "image_path")
+    digest = _sha256(path) if include_sha256 else None
+    if _stat(path) != stamp:
+        raise ValueError(f"Source changed during packing: {path}")
+    return stamp, digest
+
+
+def _prefetch_file(path, full_hw, field, include_sha256):
+    # Each worker opens its own raster and never touches the HDF5 writer.
+    stamp = _stat(path)
+    mask, nodata = None, None
+    if field == "rpc_path":
+        values = np.frombuffer(path.read_bytes(), dtype=np.uint8)
+    else:
+        import rasterio
+
+        with rasterio.open(path) as raster:
+            with_mask = field == "image_path"
+            channels, height, width = _check_raster_shape(raster, path, full_hw, with_mask)
+            bytes_per_pixel = channels * np.dtype(raster.dtypes[0]).itemsize + 2 * with_mask
+            if height * width * bytes_per_pixel > _MAX_PREFETCH_BYTES:
+                # Oversized rasters use the existing stripe writer to bound memory.
+                return None
+            values = raster.read()
+            nodata = raster.nodata
+            if with_mask:
+                mask = raster.dataset_mask() > 0
+    digest = _sha256(path) if include_sha256 else None
+    if _stat(path) != stamp:
+        raise ValueError(f"Source changed during packing: {path}")
+    return values, mask, nodata, stamp, digest
+
+
+def _write_prefetched(handle, relative, field, tile, compression, result):
+    values, mask, nodata, stamp, digest = result
+    key = _source_key(relative)
+    if field == "rpc_path":
+        handle[key] = values
+    else:
+        pixels, mask_dataset = _create_raster_datasets(handle.create_group(key), values.shape, values.dtype,
+                                                       nodata, tile, compression, mask is not None)
+        pixels[...] = values
+        if mask_dataset is not None:
+            mask_dataset[...] = mask
+    return stamp, digest
+
+
+def _archive_sources(handle, root, files, progress, tile, compression, include_sha256, workers):
+    stat, hashes = {}, {}
+    read_wait = write_time = 0.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        remaining = iter(files)
+        queue = deque()
+
+        def submit():
+            item = next(remaining, None)
+            if item is not None:
+                relative, full_hw, field = item
+                queue.append(pool.submit(_prefetch_file, root / relative, full_hw, field, include_sha256))
+
+        if workers > 1:
+            for _ in range(workers):
+                submit()
+        try:
+            for relative, full_hw, field in files:
+                progress.show(len(stat), relative)
+                result = None
+                if workers > 1:
+                    future = queue.popleft()
+                    started = monotonic()
+                    result = future.result()
+                    read_wait += monotonic() - started
+                    submit()
+                started = monotonic()
+                if result is None:
+                    stamp, digest = _pack_file(handle, root / relative, relative, full_hw, field,
+                                               tile, compression, include_sha256)
+                else:
+                    stamp, digest = _write_prefetched(handle, relative, field, tile, compression, result)
+                write_time += monotonic() - started
+                stat[relative] = stamp
+                if include_sha256:
+                    hashes[relative] = digest
+        finally:
+            for future in queue:
+                future.cancel()
+    if workers > 1:
+        print(f"\n[pack] Waited {read_wait:.1f}s for prefetched reads. H5 writes and streamed inputs took "
+              f"{write_time:.1f}s before final close.", file=sys.stderr, flush=True)
+    fingerprints = {"stat": stat}
+    if include_sha256:
+        fingerprints["sha256"] = hashes
+    return fingerprints
+
+
+def pack(root, output, *, scene_ids=None, tile=256, compression="lzf", index_cache=None, include_sha256=False,
+         workers=1):
+    if workers < 1:
+        raise ValueError("workers must be positive")
     root = discover_root(root).resolve()
     output = Path(output).expanduser().absolute()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -107,38 +226,20 @@ def pack(root, output, *, scene_ids=None, tile=256, compression="lzf", index_cac
         if not scenes:
             raise ValueError("No scenes selected for packing")
         index = _scenes_to_manifest_dict(root, scenes)
-        total = sum(len(scene["views"]) for scene in index["scenes"]) * len(_PATHS)
+        files = [(view[field], tuple(view["full_hw"]), field) for scene in index["scenes"]
+                 for view in scene["views"] for field in _PATHS]
+        total = len(files)
         progress = PackProgress(total)
-        stat, hashes = {}, {}
         with TemporaryDirectory(prefix=f".{output.name}.", dir=output.parent) as folder:
             temporary = Path(folder) / "data.h5"
             with h5py.File(temporary, "w") as handle:
-                for scene in index["scenes"]:
-                    for view in scene["views"]:
-                        for field in _PATHS:
-                            relative = view[field]
-                            progress.show(len(stat), relative)
-                            path = root / relative
-                            stamp = _stat(path)
-                            key = _source_key(relative)
-                            if field == "rpc_path":
-                                handle[key] = np.frombuffer(path.read_bytes(), dtype=np.uint8)
-                            else:
-                                _pack_raster(handle.create_group(key), path, tuple(view["full_hw"]), tile,
-                                             compression, with_mask=field == "image_path")
-                            if include_sha256:
-                                hashes[relative] = _sha256(path)
-                            if _stat(path) != stamp:
-                                raise ValueError(f"Source changed during packing: {path}")
-                            stat[relative] = stamp
-                fingerprints = {"stat": stat}
-                if include_sha256:
-                    fingerprints["sha256"] = hashes
+                fingerprints = _archive_sources(handle, root, files, progress, tile, compression, include_sha256,
+                                                workers)
                 handle[_METADATA] = json.dumps({"index": index, "fingerprints": fingerprints})
                 handle.attrs["sat2world_version"] = _VERSION
             temporary.rename(output)
             progress.show(total, "complete", finished=True)
-    print(f"[pack] Wrote {output} ({len(scenes)} scenes, {len(stat)} source files)", flush=True)
+    print(f"[pack] Wrote {output} ({len(scenes)} scenes, {total} source files)", flush=True)
 
 
 def main():
@@ -149,13 +250,14 @@ def main():
     parser.add_argument("--chunk-side", type=int, default=256)
     parser.add_argument("--compression", choices=("lzf", "gzip", "none"), default="lzf")
     parser.add_argument("--data-index-cache", type=Path, help="Reuse an existing Sat2World TIFF index for this source root")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel source readers before the single H5 writer")
     parser.add_argument("--sha256", action="store_true", help="Also hash sources for SHA-256-based training manifests")
     args = parser.parse_args()
-    if args.chunk_side < 1:
-        parser.error("--chunk-side must be positive")
+    if args.chunk_side < 1 or args.workers < 1:
+        parser.error("--chunk-side and --workers must be positive")
     compression = None if args.compression == "none" else args.compression
     pack(args.data_root, args.output, scene_ids=args.scene_ids, tile=args.chunk_side, compression=compression,
-         index_cache=args.data_index_cache, include_sha256=args.sha256)
+         index_cache=args.data_index_cache, include_sha256=args.sha256, workers=args.workers)
 
 
 if __name__ == "__main__":
