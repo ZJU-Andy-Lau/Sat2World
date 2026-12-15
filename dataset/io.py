@@ -25,6 +25,8 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from dataset import h5_data
+
 if TYPE_CHECKING:
     from geometry.rpc import RPCModelParameterTorch
 
@@ -577,6 +579,8 @@ def height_tif_handles():
         handles = {}
 
         def open_height(path):
+            if h5_data.is_h5_path(path):
+                return None
             if path not in handles:
                 try:
                     import rasterio
@@ -590,7 +594,9 @@ def height_tif_handles():
 
 def _read_tif(path: str, window: tuple[int, int, int, int] | None = None, *,
               raster=None, include_mask=False) -> tuple[np.ndarray, Optional[float], Optional[np.ndarray]]:
-    """按优先级读取 tif：rasterio -> tifffile。"""
+    """Read native pixels from an H5 crop or the original TIFF readers."""
+    if h5_data.is_h5_path(path):
+        return h5_data.read_window(path, window, include_mask)
     try:
         if raster is not None:
             return _read_rasterio_window(raster, window, include_mask)
@@ -736,8 +742,12 @@ def read_rpc_file(path: str) -> "RPCModelParameterTorch":
     说明:
         该函数直接复用 geometry.rpc 的 load_rpc，不重复实现 RPC 文本解析逻辑。
     """
-    from geometry.rpc import load_rpc
+    from geometry.rpc import RPCModelParameterTorch, load_rpc
 
+    if h5_data.is_h5_path(path):
+        rpc = RPCModelParameterTorch()
+        rpc.load_from_text(h5_data.read_rpc_text(path))
+        return rpc
     return load_rpc(path, to_gpu=False)
 
 

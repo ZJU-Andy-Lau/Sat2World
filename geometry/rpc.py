@@ -58,10 +58,15 @@ class RPCModelParameterTorch:
         """
         try:
             with open(filepath, 'r') as f:
-                all_the_text = f.read().splitlines()
+                text = f.read()
         except FileNotFoundError:
             self.log(f"Error#001: cannot find {filepath} in the file system!")
             return
+        self.load_from_text(text)
+
+    def load_from_text(self, text):
+        """Parse the original RPC text from a file or immutable dataset archive."""
+        all_the_text = text.splitlines()
         rfm_line = next((i for i, line in enumerate(all_the_text) if "RFM_CORRECTION_PARAMETERS" in line), -1)
 
         data = [np.float64(text.split()[1]) for text in (all_the_text[:rfm_line - 1] if rfm_line > 0 else all_the_text)]

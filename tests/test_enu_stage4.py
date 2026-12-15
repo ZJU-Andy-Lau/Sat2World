@@ -100,6 +100,60 @@ class Stage4Test(unittest.TestCase):
         self.assertEqual(errors["height_error_m"], 3.)
         self.assertEqual(errors["3d_error_m"], 0.)
 
+    def test_h5_snapshot_preserves_windowed_pixels_masks_and_rpc(self):
+        import importlib.util
+        import numpy as np
+
+        if any(importlib.util.find_spec(name) is None for name in ("h5py", "rasterio")):
+            self.skipTest("requires the optional H5 and TIFF readers")
+        import rasterio
+        from dataset.h5_data import H5Data
+        from dataset.io import read_height_tif, read_image_tif, read_rpc_file
+        from scripts.pack_stage4_h5 import pack
+        from test_phase1_match import linear_rpc as legacy_rpc
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "root"
+            view_dir = root / "scene_7" / "view_2"
+            view_dir.mkdir(parents=True)
+            rgb = view_dir / "image_7_2.tif"
+            dsm = view_dir / "height_7_2.tif"
+            rpc = view_dir / "rpc_7_2.txt"
+            image = np.arange(3 * 22 * 24, dtype=np.uint16).reshape(3, 22, 24) + 1
+            image[:, 8, 7] = 0
+            mask = np.full((22, 24), 255, dtype=np.uint8)
+            mask[5, 8] = 0
+            elevation = np.arange(22 * 24, dtype=np.float32).reshape(22, 24)
+            elevation[6, 8], elevation[7, 8] = -9999., np.nan
+            raster = dict(driver="GTiff", width=24, height=22, transform=rasterio.transform.from_origin(4, 5, 1, 1))
+            with rasterio.open(rgb, "w", count=3, dtype="uint16", nodata=0, **raster) as dst:
+                dst.write(image)
+                dst.write_mask(mask)
+            with rasterio.open(dsm, "w", count=1, dtype="float32", nodata=-9999, **raster) as dst:
+                dst.write(elevation, 1)
+            legacy_rpc().save_rpc_to_file(rpc)
+            window = (4, 3, 12, 16)
+            reference_rgb = read_image_tif(rgb, window=window, return_valid_mask=True)
+            reference_dsm = read_height_tif(dsm, window=window)
+            reference_rpc = read_rpc_file(rpc)
+            output = Path(folder) / "packed.h5"
+            pack(root, output, tile=7)
+            archive = H5Data(output)
+            self.assertEqual(archive.scenes[0].views[0].full_hw, (22, 24))
+            view = archive.remap_scenes(archive.scenes)[0].views[0]
+            root.rename(Path(folder) / "offline")
+            torch.testing.assert_close(read_image_tif(view.image_path, window=window, return_valid_mask=True),
+                                       reference_rgb, rtol=0, atol=0)
+            torch.testing.assert_close(read_height_tif(view.height_path, window=window), reference_dsm, rtol=0, atol=0)
+            observed = vars(read_rpc_file(view.rpc_path))
+            for key, expected in vars(reference_rpc).items():
+                if torch.is_tensor(expected):
+                    torch.testing.assert_close(observed[key], expected, rtol=0, atol=0)
+                else:
+                    self.assertEqual(observed[key], expected)
+            with self.assertRaisesRegex(ValueError, "out of bounds"):
+                read_image_tif(view.image_path, window=(15, 15, 12, 16))
+
     def test_local_mirror_preserves_fingerprints_and_raster_sidecars(self):
         from dataset.stage4_mirror import build_mirror, use_mirror
 

@@ -43,7 +43,8 @@ from scripts.phase1_match import (_distributed_scene_errors, append_event, atomi
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("default_configs/enu_stage4_3dgs_4090.yaml"))
-    parser.add_argument("--data-root", required=True)
+    parser.add_argument("--data-root", help="Original TIFF dataset root")
+    parser.add_argument("--h5-data", type=Path, help="Use a Sat2World H5 archive for all-scenes training")
     parser.add_argument("--val-root")
     parser.add_argument("--work-dir", required=True, type=Path)
     parser.add_argument("--data-index-cache", type=Path, default=Path("work_dirs/enu_data_index"))
@@ -99,6 +100,10 @@ def parse_args():
     parser.add_argument("--baseline", action="store_true", help="Use fixed Gaussian attributes in evaluation")
     parser.add_argument("--export", action="store_true", help="Export the first usable evaluation target")
     args = parser.parse_args()
+    if args.data_root is None and args.h5_data is None:
+        parser.error("provide --data-root or --h5-data")
+    if args.h5_data and (not args.all_scenes or args.local_data_root or args.prepared_data or args.refresh_data_index):
+        parser.error("--h5-data requires --all-scenes and is separate from local mirrors and prepared TIFF indexes")
     if args.workers < 0 or min(args.crops_per_scene, args.val_crops) < 1:
         parser.error("worker and crop counts are invalid")
     if args.worker_threads < 1 or (args.prefetch_crops is not None and args.prefetch_crops < 1):
@@ -692,15 +697,7 @@ def _local_main(args, cfg):
               geometry_reference=reference)
 
 
-def _distributed_manifest(args, cfg):
-    from dataset.enu_dataset import _file_digest
-
-    train_root = discover_root(args.data_root).resolve()
-    val_root = discover_root(args.val_root).resolve() if args.val_root else None
-    print(f"[startup] Resolved training root {train_root}", flush=True)
-    if val_root is not None and val_root == train_root:
-        raise ValueError("use --all-scenes to train on the full root, or supply a distinct validation root")
-    train, validation = _samplers(args, cfg, roots=(train_root, val_root))
+def _stage4_manifest(train, validation, train_root, val_root):
     excluded = train.excluded_scenes
     if excluded:
         details = ", ".join(f"{item['scene']} ({item['usable_views']}/{item['required_views']})" for item in excluded)
@@ -708,8 +705,6 @@ def _distributed_manifest(args, cfg):
               f"{details}", flush=True)
     train_scenes = [scene for scene, *_ in train.scenes]
     val_scenes = [scene for scene, *_ in validation.scenes] if validation is not None else []
-    sources = sorted({name for scene in (*train_scenes, *val_scenes) for view in scene.views
-                      for name in (view.image_path, view.height_path, view.rpc_path)})
     manifest = {
         "train_root": str(train_root), "val_root": str(val_root) if val_root else None,
         "train_scene_ids": [scene.scene_id for scene in train_scenes],
@@ -719,6 +714,22 @@ def _distributed_manifest(args, cfg):
         "seed": train.seed, "views": train.config["views"], "protocol": train.protocol,
         "min_footprint_iou": train.config["min_footprint_iou"], "rpc_pixel_space": "crop",
     }
+    return manifest
+
+
+def _distributed_manifest(args, cfg):
+    from dataset.enu_dataset import _file_digest
+
+    train_root = discover_root(args.data_root).resolve()
+    val_root = discover_root(args.val_root).resolve() if args.val_root else None
+    print(f"[startup] Resolved training root {train_root}", flush=True)
+    if val_root is not None and val_root == train_root:
+        raise ValueError("use --all-scenes to train on the full root, or supply a distinct validation root")
+    train, validation = _samplers(args, cfg, roots=(train_root, val_root))
+    manifest = _stage4_manifest(train, validation, train_root, val_root)
+    sources = sorted({name for sampler in (train, validation) if sampler is not None
+                      for scene, *_ in sampler.scenes for view in scene.views
+                      for name in (view.image_path, view.height_path, view.rpc_path)})
     fingerprint = args.dataset_fingerprint or "stat"
     print(f"[startup] Fingerprinting {len(sources)} input files ({fingerprint})", flush=True)
     entries = {}
@@ -738,8 +749,8 @@ def _distributed_manifest(args, cfg):
     return train, validation, manifest
 
 
-def _reuse_stage4_data(args, cfg, path):
-    root = Path(args.data_root).expanduser().resolve(strict=True)
+def _reuse_stage4_data(args, cfg, path, *, archive=None, allow_index_superset=False):
+    root = archive.root if archive is not None else Path(args.data_root).expanduser().resolve(strict=True)
     data = _sampler_data_config(args, cfg)
     options = cfg["stage4"]
     print(f"[startup][data-manifest] loading {path}", flush=True)
@@ -755,7 +766,7 @@ def _reuse_stage4_data(args, cfg, path):
         raise ValueError(f"{path} must contain a nonempty train_scene_ids list from a stage-four run")
     excluded = manifest.get("excluded_train_scenes", [])
     saved_root = manifest.get("train_root")
-    if isinstance(saved_root, str) and root in Path(saved_root).parents:
+    if archive is None and isinstance(saved_root, str) and root in Path(saved_root).parents:
         # Match discovery on the full startup path when --data-root names a wrapper directory.
         root = discover_root(root)
     expected = {
@@ -776,15 +787,25 @@ def _reuse_stage4_data(args, cfg, path):
         raise ValueError(f"{path} must be a stage-four all-scenes data_manifest.json for the same dataset and "
                          f"sampling options. Differences: {'; '.join(mismatches)}")
     source_entries = manifest[f"source_{fingerprint}"]
-    index = {scene.scene_id: scene for scene in read_cached_scene_index(root, args.data_index_cache)}
-    if (len(set(ids)) != len(ids) or set(ids) & {item["scene"] for item in excluded}
-            or set(index) != set(ids) | {item["scene"] for item in excluded}):
-        raise ValueError(f"The scene IDs in {path} do not match the cached TIFF index")
+    records = archive.scenes if archive is not None else read_cached_scene_index(root, args.data_index_cache)
+    index = {scene.scene_id: scene for scene in records}
+    excluded_ids = {item["scene"] for item in excluded}
+    invalid_ids = len(set(ids)) != len(ids) or bool(set(ids) & excluded_ids)
+    if archive is not None or allow_index_superset:
+        matching_ids = set(ids) <= index.keys()
+    else:
+        matching_ids = set(index) == set(ids) | excluded_ids
+    if invalid_ids or not matching_ids:
+        raise ValueError(f"The training scene IDs in {path} do not match the dataset index")
     scenes = [index[scene_id] for scene_id in ids]
     sources = {name for scene in scenes for view in scene.views
                for name in (view.image_path, view.height_path, view.rpc_path)}
     if sources != source_entries.keys():
-        raise ValueError(f"The source paths in {path} do not match the cached TIFF index")
+        raise ValueError(f"The source paths in {path} do not match the dataset index")
+    if archive is not None and archive.source_entries(fingerprint, scenes) != source_entries:
+        raise ValueError(f"The H5 source fingerprints do not match {path}")
+    if archive is not None:
+        scenes = archive.remap_scenes(scenes)
     train = Stage4Sampler(scenes, data, cfg["seed"], args.crops_per_scene, options["protocol"], options["render_side"],
                           single_source=options.get("cross_view_render_weight", 0.) > 0, defer_footprints=True)
     train.excluded_scenes = excluded
@@ -798,7 +819,31 @@ def _reuse_stage4_data(args, cfg, path):
     return train, None, manifest
 
 
+def _stage4_h5_data(args, cfg):
+    from dataset.h5_data import H5Data
+
+    archive = H5Data(args.h5_data)
+    if args.data_root:
+        requested = Path(args.data_root).expanduser().resolve()
+        if requested != archive.root and requested not in archive.root.parents:
+            raise ValueError(f"--data-root {requested} does not match the H5 source {archive.root}")
+    if args.reuse_data_manifest:
+        return _reuse_stage4_data(args, cfg, args.reuse_data_manifest, archive=archive)
+    options = cfg["stage4"]
+    data = _sampler_data_config(args, cfg)
+    train = Stage4Sampler(archive.remap_scenes(archive.scenes), data, cfg["seed"], args.crops_per_scene,
+                          options["protocol"], options["render_side"],
+                          single_source=options.get("cross_view_render_weight", 0.) > 0)
+    original = {scene.scene_id: scene for scene in archive.scenes}
+    kind = args.dataset_fingerprint or "stat"
+    manifest = _stage4_manifest(train, None, archive.root, None)
+    manifest[f"source_{kind}"] = archive.source_entries(kind, [original[sid] for sid in manifest["train_scene_ids"]])
+    return train, None, manifest
+
+
 def _stage4_data(args, cfg):
+    if getattr(args, "h5_data", None):
+        return _stage4_h5_data(args, cfg)
     previous_manifest = getattr(args, "reuse_data_manifest", None)
     if previous_manifest is not None:
         return _reuse_stage4_data(args, cfg, previous_manifest)
@@ -912,7 +957,7 @@ def _distributed_main(args, cfg, stack):
 
     resume_path = primary(prepare_work)
     if is_main_process():
-        print(f"[startup] Preparing training data at {args.data_root}", flush=True)
+        print(f"[startup] Preparing training data at {args.h5_data or args.data_root}", flush=True)
     def prepare_data():
         sampler, validation, manifest = _stage4_data(args, cfg)
         if args.local_data_root:
@@ -1016,7 +1061,8 @@ def _distributed_main(args, cfg, stack):
                    "profile_updates": args.profile_updates, "loader_backend": args.loader_backend,
                    "prefetch_crops": (depth or args.workers) if args.workers else 0,
                    "worker_threads": args.worker_threads, "frozen_diagnostics_every": args.frozen_diagnostics_every,
-                   "local_data_root": str(args.local_data_root) if args.local_data_root else None}
+                   "local_data_root": str(args.local_data_root) if args.local_data_root else None,
+                   "h5_data": str(args.h5_data.resolve()) if args.h5_data else None}
     primary(persist_data)
     primary(lambda: atomic_json(work / "environment.json", {**provenance, **immutable, "distributed": execution,
                          "performance": performance, "device": torch.cuda.get_device_name(device),

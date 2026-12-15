@@ -173,3 +173,35 @@ python -m scripts.stage4_local_data "$RUN/data_manifest.json" "$LOCAL_DATA" --wo
 在训练命令中保留原 `--data-root` 与 `--reuse-data-manifest`，并加入 `--local-data-root "$LOCAL_DATA"`。镜像路径应指向节点本地文件系统。可以用 `findmnt -T "$(dirname "$LOCAL_DATA")"` 检查。
 
 对照实验使用相同范围和同一断点。数据回放可用 `python -m scripts.profile_stage4_data "$RUN" --cursor {251..298} --workers 4 --threads 1 --loader-backend process --prefetch-crops 32 --local-data-root "$LOCAL_DATA"`。逐项切换线程与进程，以及有无本地镜像。正式训练比较同等规模的更新区间，用 `diagnose_stage4_events.py` 检查 `wall_crops_per_second`、`max_input_wait_seconds` 和峰值显存。
+
+## 可选的 H5 数据输入
+
+H5 只在安装 `h5py` 后启用，原 TIFF/RPC 目录仍可以用原命令读取。打包是一项独立操作，可以直接在共享盘上生成 H5 并重复使用。以下命令先打包 3 个场景作试验。省略 `--scene-ids` 会打包整个数据根。可用 `--data-index-cache work_dirs/enu_data_index` 复用已生成的 TIFF 索引。只在需要与 SHA-256 manifest 对照时加 `--sha256`。
+
+```bash
+python -m pip install h5py
+python -m scripts.pack_stage4_h5 ./data/JAX_train ./data/JAX_pilot.h5 \
+  --scene-ids 28 120 239 --chunk-side 256 --compression lzf \
+  --data-index-cache work_dirs/enu_data_index
+```
+
+H5 保存原始 TIFF 像素、位深、nodata、RGB 数据集掩码、原始 RPC 文本、视图索引和源文件指纹。默认使用 256×256 空间块与无损 LZF，另可选择 `gzip` 或 `none`。打包按条带读取原图，发布前验证文件未变更并关闭 H5。归一化、RGB 无效像素处理、高程无效值填充、RPC 文本解析和裁块监督沿用原逻辑。
+
+在阶段四全场景训练命令中加入 `--h5-data PATH`。启用该选项时，可以省略 `--data-root`。每个进程按需打开 H5 并只读取对应像素窗口。可以带 `--reuse-data-manifest` 在原运行目录续训，程序按原 manifest 校验包内的训练视图和源指纹；子集包适合独立试验目录。若需要使用已有的全量断点，H5 必须包含原 manifest 的全部训练场景。
+
+下面两次回放使用相同的场景集和游标。预检只写入轻量清单。需要原 TIFF 场景索引来运行 TIFF 基线。
+
+```bash
+PILOT=./work_dirs/stage4_h5_pilot
+python -m scripts.stage4_3dgs --all-scenes --h5-data ./data/JAX_pilot.h5 \
+  --crops-per-scene 8 --preflight-only --work-dir "$PILOT" \
+  --config default_configs/enu_stage4_3dgs_512_full_4090.yaml
+
+python -m scripts.profile_stage4_data "$PILOT" --cursor {1..24} --repeats 3 \
+  --threads 1 --workers 4 --loader-backend process --prefetch-crops 16 \
+  --guided-crops --gpu-render-coverage
+
+python -m scripts.profile_stage4_data "$PILOT" --cursor {1..24} --repeats 3 \
+  --threads 1 --workers 4 --loader-backend process --prefetch-crops 16 \
+  --guided-crops --gpu-render-coverage --h5-data ./data/JAX_pilot.h5
+```

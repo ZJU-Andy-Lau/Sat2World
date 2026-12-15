@@ -12,13 +12,15 @@ from unittest.mock import patch
 
 import torch
 
-from dataset import enu_dataset, enu_epoch_dataset, enu_stage4_dataset, phase1_dataset
+from dataset import enu_dataset, enu_epoch_dataset, enu_stage4_dataset, h5_data, phase1_dataset
 from engine.enu_ddp import SceneSamples, _scene_loader
 from geometry.rpc import RPCModelParameterTorch
 from scripts.stage4_3dgs import _reuse_stage4_data
 
 
 PHASES = (
+    (h5_data, "read_window", "read_h5_window"),
+    (h5_data, "read_rpc_text", "read_h5_rpc"),
     (enu_epoch_dataset, "_prepare_epoch_scene", "scene_footprint"),
     (enu_epoch_dataset.EpochENUSampler, "_sample_crop", "crop_search_other"),
     (enu_epoch_dataset.EpochENUSampler, "_guided_crop", "guided_search"),
@@ -114,12 +116,16 @@ def main():
     parser.add_argument("--repeats", type=int, default=2, help="Replays using the same sampler in this process")
     parser.add_argument("--guided-crops", action=argparse.BooleanOptionalAction, default=None,
                         help="Override the run's training crop strategy for this replay")
+    parser.add_argument("--gpu-render-coverage", action=argparse.BooleanOptionalAction, default=None,
+                        help="Skip CPU coverage generation to replay a run using deferred GPU coverage")
     parser.add_argument("--threads", type=int, default=2, help="PyTorch CPU threads used during a replay")
     parser.add_argument("--workers", type=int, help="Benchmark the training prefetcher with N workers (0 is serial)")
     parser.add_argument("--loader-backend", choices=("thread", "process"), default="thread")
     parser.add_argument("--prefetch-crops", type=int)
     parser.add_argument("--worker-threads", type=int, default=1)
-    parser.add_argument("--local-data-root", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--local-data-root", type=Path)
+    source.add_argument("--h5-data", type=Path, help="Replay the same crop sequence using an H5 archive")
     parser.add_argument("--data-index-cache", type=Path, default=Path("work_dirs/enu_data_index"))
     args = parser.parse_args()
     if min(*args.cursor, args.repeats, args.threads) < 1:
@@ -136,19 +142,24 @@ def main():
     manifest_path = args.run / "data_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     cfg = json.loads((args.run / "config.json").read_text(encoding="utf-8"))
-    environment = json.loads((args.run / "environment.json").read_text(encoding="utf-8"))
+    try:
+        environment = json.loads((args.run / "environment.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        environment = {}  # A preflight directory has no training environment yet.
     stage4 = cfg["stage4"]
     request = SimpleNamespace(data_root=manifest["train_root"], data_index_cache=args.data_index_cache,
                               crops_per_scene=stage4["crops_per_scene"], source_views=stage4.get("source_views"),
                               dataset_fingerprint=None)
     torch.set_num_threads(args.threads)
-    sampler, _, manifest = _reuse_stage4_data(request, cfg, manifest_path)
+    archive = h5_data.H5Data(args.h5_data) if args.h5_data else None
+    sampler, _, manifest = _reuse_stage4_data(request, cfg, manifest_path, archive=archive, allow_index_superset=True)
     if args.local_data_root:
         from dataset.stage4_mirror import use_mirror
         use_mirror(sampler, manifest, args.local_data_root)
     guided = stage4.get("guided_crops", False) if args.guided_crops is None else args.guided_crops
     sampler.config = {**sampler.config, "guided_crops": guided}
-    sampler.defer_coverage = environment.get("performance", {}).get("gpu_render_coverage", False)
+    sampler.defer_coverage = (environment.get("performance", {}).get("gpu_render_coverage", False)
+                              if args.gpu_render_coverage is None else args.gpu_render_coverage)
     samples = SceneSamples(sampler, cfg["seed"], paired=False)
     if args.workers is not None:
         depth = args.prefetch_crops
