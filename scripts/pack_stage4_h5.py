@@ -1,17 +1,55 @@
 """Package a Sat2World dataset root as one H5 archive of native, window-readable pixels."""
 
 import argparse
+from datetime import timedelta
 import fcntl
 from hashlib import sha256
 import json
 from pathlib import Path
+from shutil import get_terminal_size
+import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 import numpy as np
 
 from dataset.h5_data import _h5py, _METADATA, _PATHS, _source_key, _VERSION
 from dataset.io import _scenes_to_manifest_dict, read_cached_scene_index, scan_dataset_root
 from dataset.phase1_dataset import discover_root
+
+
+class PackProgress:
+    def __init__(self, total):
+        self.total = total
+        self.started = monotonic()
+        self.terminal = sys.stderr.isatty()
+        self.interval = .5 if self.terminal else 15.
+        self.next_report = self.started
+
+    def show(self, completed, current, *, finished=False):
+        now = monotonic()
+        if now < self.next_report and not finished:
+            return
+        self.next_report = now + self.interval
+        fraction = completed / self.total
+        elapsed = now - self.started
+        remaining = elapsed * (self.total - completed) / completed if completed else None
+        elapsed_text = str(timedelta(seconds=int(elapsed)))
+        eta_text = str(timedelta(seconds=int(remaining))) if remaining is not None else "--:--:--"
+        filled = int(16 * fraction)
+        bar = "#" * filled + "-" * (16 - filled)
+        line = (f"[pack] [{bar}] {fraction:6.1%} {completed}/{self.total} files "
+                f"elapsed {elapsed_text} ETA {eta_text}")
+        if self.terminal:
+            width = get_terminal_size(fallback=(120, 24)).columns - 1
+            room = width - len(line) - 2
+            if room >= 4:
+                display = current if len(current) <= room else f"...{current[-(room - 3):]}"
+                line = f"{line}  {display}"
+            line = line[:width]
+            print(f"\r{line}\033[K", end="\n" if finished else "", file=sys.stderr, flush=True)
+        else:
+            print(f"{line}  {current}", file=sys.stderr, flush=True)
 
 
 def _stat(path):
@@ -69,14 +107,17 @@ def pack(root, output, *, scene_ids=None, tile=256, compression="lzf", index_cac
         if not scenes:
             raise ValueError("No scenes selected for packing")
         index = _scenes_to_manifest_dict(root, scenes)
+        total = sum(len(scene["views"]) for scene in index["scenes"]) * len(_PATHS)
+        progress = PackProgress(total)
         stat, hashes = {}, {}
         with TemporaryDirectory(prefix=f".{output.name}.", dir=output.parent) as folder:
             temporary = Path(folder) / "data.h5"
             with h5py.File(temporary, "w") as handle:
-                for number, scene in enumerate(index["scenes"], 1):
+                for scene in index["scenes"]:
                     for view in scene["views"]:
                         for field in _PATHS:
                             relative = view[field]
+                            progress.show(len(stat), relative)
                             path = root / relative
                             stamp = _stat(path)
                             key = _source_key(relative)
@@ -90,14 +131,13 @@ def pack(root, output, *, scene_ids=None, tile=256, compression="lzf", index_cac
                             if _stat(path) != stamp:
                                 raise ValueError(f"Source changed during packing: {path}")
                             stat[relative] = stamp
-                    if number % 10 == 0 or number == len(scenes):
-                        print(f"[pack] {number}/{len(scenes)} scenes", flush=True)
                 fingerprints = {"stat": stat}
                 if include_sha256:
                     fingerprints["sha256"] = hashes
                 handle[_METADATA] = json.dumps({"index": index, "fingerprints": fingerprints})
                 handle.attrs["sat2world_version"] = _VERSION
             temporary.rename(output)
+            progress.show(total, "complete", finished=True)
     print(f"[pack] Wrote {output} ({len(scenes)} scenes, {len(stat)} source files)", flush=True)
 
 

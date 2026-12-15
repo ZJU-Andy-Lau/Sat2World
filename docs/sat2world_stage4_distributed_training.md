@@ -185,7 +185,7 @@ python -m scripts.pack_stage4_h5 ./data/JAX_train ./data/JAX_pilot.h5 \
   --data-index-cache work_dirs/enu_data_index
 ```
 
-H5 保存原始 TIFF 像素、位深、nodata、RGB 数据集掩码、原始 RPC 文本、视图索引和源文件指纹。默认使用 256×256 空间块与无损 LZF，另可选择 `gzip` 或 `none`。打包按条带读取原图，发布前验证文件未变更并关闭 H5。归一化、RGB 无效像素处理、高程无效值填充、RPC 文本解析和裁块监督沿用原逻辑。
+H5 保存原始 TIFF 像素、位深、nodata、RGB 数据集掩码、原始 RPC 文本、视图索引和源文件指纹。默认使用 256×256 空间块与无损 LZF，另可选择 `gzip` 或 `none`。打包按条带读取原图，按源文件数显示进度及预计剩余时间，发布前验证文件未变更并关闭 H5。归一化、RGB 无效像素处理、高程无效值填充、RPC 文本解析和裁块监督沿用原逻辑。
 
 在阶段四全场景训练命令中加入 `--h5-data PATH`。启用该选项时，可以省略 `--data-root`。每个进程按需打开 H5 并只读取对应像素窗口。可以带 `--reuse-data-manifest` 在原运行目录续训，程序按原 manifest 校验包内的训练视图和源指纹；子集包适合独立试验目录。若需要使用已有的全量断点，H5 必须包含原 manifest 的全部训练场景。
 
