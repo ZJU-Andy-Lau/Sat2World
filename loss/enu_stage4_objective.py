@@ -128,14 +128,15 @@ def geometry_metrics(surface, sample, *, record_support=False, training_metrics=
 
 
 @torch.no_grad()
-def target_height_metrics(image, target, sample, support, data):
+def target_height_metrics(image, target, sample, support, data, *, height_data=None):
     from dataset.io import read_height_tif
     from dataset.phase1_dataset import cached_rpc, crop_transform
     from geometry.enu_rpc import ENUFrame, dense_pixel_grid
     from geometry.phase1_geometry import unproject
 
     side = support.shape[-1]
-    height, valid = read_height_tif(target["height_path"], window=target["window"])
+    height, valid = (read_height_tif(target["height_path"], window=target["window"])
+                     if height_data is None else height_data)
     relief = F.adaptive_max_pool2d(height[None], (side, side)) + F.adaptive_max_pool2d(-height[None], (side, side))
     height = F.adaptive_avg_pool2d(height[None], (side, side))[0, 0].flatten().double()
     valid = F.adaptive_avg_pool2d(valid[None].float(), (side, side))[0, 0].flatten() >= 1.

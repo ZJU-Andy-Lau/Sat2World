@@ -273,8 +273,11 @@ class EpochENUSampler:
         if retry:
             entropy.append(retry)
         rng = np.random.default_rng(np.random.SeedSequence(entropy))
-        size = int(rng.choice(sizes))
-        candidates_by_size = [size]+[int(n) for n in rng.permutation(list(sizes)) if n != size]
+        if self.config.get("prefer_more_views"):
+            candidates_by_size = list(reversed(sizes))
+        else:
+            size = int(rng.choice(sizes))
+            candidates_by_size = [size]+[int(n) for n in rng.permutation(list(sizes)) if n != size]
         if self.config.get("guided_crops"):
             crop = self._guided_crop(scene, candidates, regions, height, candidates_by_size,
                                      slot, entropy, reference_frame)
@@ -381,11 +384,11 @@ class EpochENUSampler:
                         continue
         return None
 
-    def draw_affine_observation(self, base, epoch, cursor, *, paired=False, augment_coordinates=True):
-        """Resample a scene's crop if the perturbed camera cannot be fitted."""
+    def draw_affine_observation(self, base, epoch, cursor, *, paired=False, augment_coordinates=True, retry_crops=True):
+        """Retry the affine observation and optionally find a new crop if refitting fails."""
         slot = base["metadata"]["crop_index"]
         bounds = self.config["online_train_affine_px"]
-        for retry in range(8):
+        for retry in range(8 if retry_crops else 1):
             try:
                 if retry:
                     base = self._sample_crop(epoch, slot, retry=retry)
