@@ -36,6 +36,7 @@ from third_party import vggt_omega
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--affine-sampling", choices=("legacy", "full-frame"), help="Training only. New RPC-refit runs default to full-frame")
     parser.add_argument("--config", default="default_configs/phase1_match_4090.yaml")
     parser.add_argument("--data-root", required=True)
     parser.add_argument("--val-root")
@@ -1119,6 +1120,9 @@ def _main(args, cleanup):
                  "data_manifest_sha256": manifest_key}
     state_path = args.checkpoint or args.resume or args.init_from
     state = torch.load(state_path, map_location="cpu", weights_only=False) if state_path else None
+    if online and not args.eval_only and (args.affine_sampling or data_cfg.get("affine_augmentation") == "rpc_refit"):
+        from geometry.full_frame_affine import configure_sampling
+        configure_sampling(cfg, train_samples, args.affine_sampling, state if args.resume else None)
     stage3_finetune = bool(args.init_from and stage3(cfg) and state["phase"] == phase_name(cfg))
     if state is not None:
         reference = state["immutable"]

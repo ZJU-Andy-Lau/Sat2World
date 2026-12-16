@@ -159,8 +159,9 @@ def enu_ray_grid(cameras, levels, side):
     return torch.stack(rays), torch.stack(validity), max(ray_errors)
 
 
-def _variant(base, view_shifts, rng, config, *, record_view_shifts=False):
-    draws = [pixel_perturbation(rng, shift) for shift in view_shifts]
+def _variant(base, view_shifts, rng, config, *, record_view_shifts=False, draws=None):
+    if draws is None:
+        draws = [pixel_perturbation(rng, shift) for shift in view_shifts]
     affines, shifts = zip(*draws, strict=True)
     matrices = torch.stack(affines)
     correction = torch.linalg.inv(matrices)
@@ -218,6 +219,25 @@ def augment_enu_training_sample(base, ray_config, bounds, seed, cursor, *, clean
     rng = np.random.default_rng(np.random.SeedSequence(entropy))
     views = len(base["geometry"]["cameras"])
     for _ in range(16):
+        if ray_config.get("affine_sampling") == "full-frame":
+            from geometry.full_frame_affine import draw_full_affine, extent, restrict
+
+            draws, records = [], []
+            for index, (hw, window) in enumerate(zip(base["metadata"]["full_hw"], base["metadata"]["windows"], strict=True)):
+                if index == 0 and clean_reference:
+                    kind, global_matrix = "reference", torch.eye(3, dtype=torch.double)
+                else:
+                    kind, global_matrix = draw_full_affine(rng, hw, limit=ray_config.get("affine_output_limit", 11.))
+                local = restrict(global_matrix, window)
+                draws.append((local, extent(local, window[2:])))
+                records.append({"kind": kind, "forward": global_matrix.tolist()})
+            try:
+                result = _variant(base, None, rng, ray_config, record_view_shifts=True, draws=draws)
+                result["metadata"]["full_frame_perturbations"] = records
+                return result
+            except UnusableCrop as error:
+                last_error = error
+                continue
         shifts = rng.uniform(*bounds, size=views-int(clean_reference))
         if clean_reference:
             shifts = [0., *shifts]

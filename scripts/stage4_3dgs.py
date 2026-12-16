@@ -42,6 +42,7 @@ from scripts.phase1_match import (_distributed_scene_errors, append_event, atomi
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--affine-sampling", choices=("legacy", "full-frame"), help="Training only. New RPC-refit runs default to full-frame")
     parser.add_argument("--config", type=Path, default=Path("default_configs/enu_stage4_3dgs_4090.yaml"))
     parser.add_argument("--data-root", help="Original TIFF dataset root")
     parser.add_argument("--h5-data", type=Path, help="Use a Sat2World H5 archive for all-scenes training")
@@ -667,6 +668,9 @@ def _local_main(args, cfg):
                 immutable["geometry_reference_sha256"] = _file_digest(path.resolve(strict=True))
             else:
                 raise ValueError("initializing from stage four requires the original --geometry-reference")
+        from geometry.full_frame_affine import configure_sampling
+        if not args.eval_only:
+            configure_sampling(cfg, sampler, args.affine_sampling, state if resume else None)
         _validate_training_source(state, cfg, immutable, resume, args.guided_crops)
         if cfg["stage4"].get("guided_crops"):
             sampler.config = {**sampler.config, "guided_crops": True}
@@ -1018,6 +1022,9 @@ def _distributed_main(args, cfg, stack):
             immutable["geometry_reference_sha256"] = primary(lambda: _file_digest(path.resolve(strict=True)))
         else:
             raise ValueError("initializing from stage four with validation selection requires --geometry-reference")
+    from geometry.full_frame_affine import configure_sampling
+    if not args.eval_only:
+        configure_sampling(cfg, sampler, args.affine_sampling, state if resume else None)
     switching_crops = _validate_training_source(state, cfg, immutable, resume, args.guided_crops)
     if resume and state.get("distributed", {}).get("execution") != execution:
         raise ValueError("exact resume needs the original trainer, world size and precision; use --init-from to migrate")

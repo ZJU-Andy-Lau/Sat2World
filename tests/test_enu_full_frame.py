@@ -1,0 +1,226 @@
+"""Regression tests for whole-image augmentation, scene calibration and rendering."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from dataset.enu_full_frame import starts, read_views, plan_windows
+from geometry.enu_mosaic import frame_transform, rotate_quats, feather
+from geometry.enu_rpc import ENUFrame
+from geometry.full_frame_affine import draw_full_affine, extent, restrict, fit_scene, configure_sampling, grid
+from render.rpc_gaussian_renderer import cov3d_from_scale_rotation
+
+
+def test_anchored_lattice():
+    assert starts(2048, .25) == [0, 384, 768, 1152, 1536]
+    assert starts(512, .25) == [0]
+    a = starts(1921, .25)
+    assert a[-1] == 1921-512 and np.max(np.diff(a)) <= 384 and np.ptp(np.diff(a)) <= 1
+    with pytest.raises(ValueError):
+        starts(511, .25)
+    assert feather((0, 0, 512, 512), (1024, 1024), "cpu")[0, 0] == 1
+
+
+def test_whole_frame_and_inverse_exact():
+    rng = np.random.default_rng(79)
+    types = set()
+    for _ in range(300):
+        hw = (1900, 2048)
+        name, d = draw_full_affine(rng, hw)
+        types.add(name)
+        assert extent(d, hw) <= 10
+        assert extent(torch.linalg.inv(d), hw) <= 11
+        origin = (1203, 943)
+        local = restrict(d, origin)
+        np.testing.assert_allclose(local[:2, :2], d[:2, :2], atol=1e-12)
+        torch.testing.assert_close(restrict(d.inverse(), origin), local.inverse())
+        points = torch.rand(50, 2, dtype=torch.double)*511
+        offset = points.new_tensor(origin)
+        torch.testing.assert_close((points+offset)@d[:2, :2].T+d[:2, 2]-offset,
+                                   points@local[:2, :2].T+local[:2, 2])
+    assert types == {"clean", "small", "translation", "affine", "linear"}
+
+
+@pytest.mark.parametrize("method", ["center", "grid", "hybrid"])
+def test_fit_scene_exact_and_degenerate(method):
+    truth = torch.tensor([[1.001, -.002, 3.], [.0025, .999, -4.], [0., 0., 1.]], dtype=torch.double)
+    observations = [(o, restrict(truth, o).numpy()) for o in grid((1537, 1281), 5).tolist()]
+    result, info = fit_scene(observations+observations[:3], (2048, 1792), method)
+    np.testing.assert_allclose(result, truth, atol=1e-10)
+    assert not info["translation_only"]
+    result, info = fit_scene(observations[:5], (2048, 1792), method)
+    assert info["translation_only"]
+    np.testing.assert_allclose(result[:2, :2], np.eye(2))
+
+
+def test_resume_sampling():
+    sampler = SimpleNamespace(config={"affine_augmentation": "rpc_refit", "clean_reference": True})
+    cfg = {"train": {}, "geometry": {}}
+    old = {"config": {"train": {}}}
+    configure_sampling(cfg, sampler, None, old)
+    assert "affine_sampling" not in cfg["train"]
+    with pytest.raises(ValueError):
+        configure_sampling(cfg, sampler, "full-frame", old)
+    configure_sampling(cfg, sampler, None)
+    assert sampler.config["affine_sampling"] == cfg["train"]["affine_sampling"] == "full-frame"
+    new = SimpleNamespace(config={"affine_augmentation": "rpc_refit", "clean_reference": True})
+    configure_sampling(cfg, new, None, {"config": cfg})
+    assert new.config == sampler.config
+
+
+def test_rigid_transform_and_covariance():
+    f = ENUFrame.at([31., -81., 10.])
+    g = ENUFrame.at([30.997, -81.003, -20.])
+    q, t = frame_transform(f, g)
+    p = torch.randn(20, 3, dtype=torch.double)
+    torch.testing.assert_close(g.to_ecef(p@q.T+t), f.to_ecef(p), atol=1e-8, rtol=0)
+    s = torch.rand(20, 3, dtype=torch.double)
+    quat = torch.randn(20, 4, dtype=torch.double)
+    expected = q @ cov3d_from_scale_rotation(s, quat) @ q.T
+    torch.testing.assert_close(cov3d_from_scale_rotation(s, rotate_quats(q, quat)), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA gsplat")
+def test_split_render_matches_single_tile():
+    pytest.importorskip("gsplat")
+    from render.full_frame_gaussians import render_scene
+    from render.enu_gaussians import given_pinhole
+    camera = given_pinhole([[128., 0., 255.5], [0., 128., 255.5], [0., 0., 1.]], np.eye(4))
+    field = torch.tensor([[0., 0., 2., .3, .3, .3, 1., 0., 0., 0., .95, 1., 0., 0.],
+                          [0., 0., 4., .4, .4, .4, 1., 0., 0., 0., .95, 0., 1., 0.]], device="cuda")
+    full = render_scene(field, camera, (64, 64), 64)
+    tiles = render_scene(field, camera, (64, 64), 32)
+    assert tiles[32, 32, 0] > tiles[32, 32, 1]
+    np.testing.assert_allclose(tiles, full, atol=1e-5)
+
+
+def test_real_rpc_refit_if_available(tmp_path):
+    from pathlib import Path
+    import yaml
+    from dataset.enu_epoch_dataset import EpochENUSampler
+    from dataset.io import scan_dataset_root
+    from scripts.phase1_match import enu_data_config
+
+    root = Path("data/test_total_frame_sat2world")
+    if not root.exists():
+        pytest.skip("local JAX example unavailable")
+    cfg = yaml.safe_load(Path("default_configs/enu_stage3_normal_finetune_4090.yaml").read_text())
+    data = enu_data_config(cfg)
+    data["guided_crops"] = True
+    sampler = EpochENUSampler(scan_dataset_root(root), data, 1473, 1)
+    configure_sampling(cfg, sampler, None)
+    sample = sampler._sample_crop(0, 0)
+    _, a = sampler.draw_affine_observation(sample, 0, 23, augment_coordinates=False)
+    _, b = sampler.draw_affine_observation(sample, 0, 23, augment_coordinates=False)
+    _, c = sampler.draw_affine_observation(sample, 0, 24, augment_coordinates=False)
+    assert torch.equal(a["inputs"]["images"], sample["inputs"]["images"])
+    assert torch.equal(a["inputs"]["raymap"], b["inputs"]["raymap"])
+    assert not torch.equal(a["inputs"]["raymap"], c["inputs"]["raymap"])
+    for i, rec in enumerate(a["metadata"]["full_frame_perturbations"]):
+        local = restrict(torch.tensor(rec["forward"], dtype=torch.double), a["metadata"]["windows"][i])
+        torch.testing.assert_close(a["geometry"]["target_affines"][i], local.inverse())
+        pixels = torch.tensor([[20., 30.], [300., 260.], [480., 440.]], dtype=torch.double)
+        world, ok, _ = sample["geometry"]["cameras"][i].unproject_at_up(pixels, pixels.new_zeros(()))
+        corrected, valid = a["geometry"]["cameras"][i].project(world, a["geometry"]["target_affines"][i])
+        assert (ok & valid).all()
+        torch.testing.assert_close(corrected, pixels, atol=.05, rtol=0)
+        if not i:
+            torch.testing.assert_close(local, torch.eye(3, dtype=torch.double))
+    args = SimpleNamespace(reference_view=3, overlap=.25, height_m=-22., height_dsm=None,
+                           max_supplements=0, source_views=4, groups_per_window=2)
+    views = read_views(root, 72, tmp_path)
+    ref, groups, masks, _ = plan_windows(views, args, .8)
+    assert ref == 3 and len(groups) == 50 and masks[3].all()
+    assert all(g["iou"] >= .8 and g["ids"][0] == ref for g in groups)
+
+
+def test_auto_without_evidence_keeps_identity(monkeypatch):
+    from geometry import enu_scene_calibration as calibration
+    monkeypatch.setattr(calibration, "tracks", lambda *args: {})
+    views = {i: SimpleNamespace(full_hw=(1024, 2048), rpc_path="test") for i in range(3)}
+    matrix = np.eye(3)
+    matrix[0, 2] = 5.
+    chosen, report = calibration.calibrate(views, 0, {i: [((0, 0), matrix)] for i in views}, {}, "auto")
+    for i in views:
+        np.testing.assert_array_equal(chosen[i], np.eye(3))
+    assert report[1]["reason"] == "insufficient_evidence"
+    assert report[0]["reason"] == "reference"
+
+
+def test_duplicate_and_outlier_influence():
+    observations = [(o, np.eye(3)) for o in grid((1537, 1537), 5).tolist()]
+    bad = np.eye(3)
+    bad[0, 2] = 50.
+    result, info = fit_scene(observations + [((768, 768), bad)]*100, (2048, 2048))
+    assert info["windows"] == 25
+    assert abs(result[0, 2]) < .1
+
+
+def test_clean_legacy_sampler():
+    sampler = SimpleNamespace(config={})
+    configure_sampling({"train": {}}, sampler, None)
+    assert sampler.config == {}
+    with pytest.raises(ValueError):
+        configure_sampling({"train": {}}, sampler, "full-frame")
+
+
+def test_corrected_overlap():
+    from geometry.enu_mosaic import corrected_overlap
+    class Camera:
+        def unproject_at_up(self, rc, up, matrix):
+            x = rc-matrix[:2, 2]
+            return x, torch.ones(len(x), dtype=torch.bool), None
+    group = {"ids": [0, 1], "windows": [(10, 20, 512, 512)]*2}
+    corrections = {0: np.eye(3), 1: np.eye(3)}
+    corrections[1][1, 2] = 5
+    assert corrected_overlap([Camera()]*2, group, corrections) == pytest.approx(507/517)
+
+def test_rpc_projection_jacobian():
+    from render.full_frame_gaussians import project_chunk
+
+    class Camera:
+        def project(self, p, jacobian):
+            x, y, z = p.double().T
+            row, col = x + y*z, 3*y + x*z
+            ones = torch.ones_like(x)
+            j = torch.stack((ones, z, y, z, 3*ones, x), 1).reshape(-1, 2, 3)
+            return torch.stack((row, col), -1), z.isfinite(), j
+
+    a = torch.tensor([[1., .01, 1.], [-.02, 1., 2.], [0., 0., 1.]], dtype=torch.double)
+    camera = Camera(), a
+    x = torch.tensor([[.1, .2, 2.], [.1, .2, 4.]], dtype=torch.double)
+    _, j, depth, good = project_chunk(x, camera, 512, 8.)
+    assert good.all() and depth[0] > depth[1]
+    for k, offset in enumerate(torch.eye(3, dtype=torch.double)*.01):
+        plus = project_chunk(x+offset, camera, 512, 8.)[0]
+        minus = project_chunk(x-offset, camera, 512, 8.)[0]
+        torch.testing.assert_close((plus-minus)/.02, j[..., k], atol=3e-5, rtol=1e-5)
+
+
+def test_duplicate_fusion_and_opacity(tmp_path, monkeypatch):
+    from geometry import enu_mosaic as mosaic
+    from engine.enu_full_frame import assemble_field
+
+    def predict(*args):
+        xyz = torch.ones(1, 512, 512, 3)
+        valid = torch.zeros(1, 512, 512, dtype=torch.bool)
+        valid[:, 200:205, 230:234] = True
+        attr = torch.ones(1, 512, 512, 11)
+        attr[..., 7] = .6
+        return xyz, xyz, valid, attr
+    monkeypatch.setattr(mosaic, "window_predictions", predict)
+    monkeypatch.setattr(mosaic, "corrected_overlap", lambda *args: 1.)
+    for k in range(2):
+        torch.save({"cameras": []}, tmp_path/f"{k}.pt")
+    groups = [dict(ids=[0], windows=[(0, 0, 512, 512)], cache=f"{k}.pt") for k in range(2)]
+    fields = []
+    for n in (1, 2):
+        work = mosaic.merge_windows(None, {"data": {"min_footprint_iou": .8}}, True, groups[:n],
+                                    {0: SimpleNamespace(full_hw=(512, 512))}, {}, None, "cpu", None, tmp_path)
+        zeros = np.zeros((512, 512), np.int16)
+        work[0].update(hits=zeros, conflicts=zeros, density=zeros+1)
+        fields.append(assemble_field(work, dict(center="final", opacity_reference_side=256,
+                                                opacity_reference_budget=96000), tmp_path, "cpu"))
+    assert len(fields[0]) == 20
+    torch.testing.assert_close(fields[0], fields[1])

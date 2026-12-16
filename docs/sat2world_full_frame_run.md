@@ -1,0 +1,94 @@
+# 全幅推理与训练扰动使用说明
+
+适用于原生 512 像素裁窗的 ENU 阶段三、阶段四。数学推导见 [整景推理方案](sat2world_full_frame_inference_plan.md)。以下记录本次实现和实际测试范围。
+
+## 1. 推理
+
+在仓库根目录运行。环境沿用 geo，另需 pyproj 3.x，阶段四需要 gsplat。只使用来自可信来源的权重和推理缓存。
+
+已校准的样例可直接使用带内嵌 RPC 的原始卫星 TIFF，提供椭球高基准即可。以下 -22 m 仅适用于本例，生产时换成测区的先验值。
+
+```bash
+python -m scripts.infer_full_frame \
+  --input data/test_total_frame --scene-id 72 \
+  --checkpoint work_dirs/stage4_4090_512_full_100ep/last.pt \
+  --reference-view 3 --height-m -22 --correction identity \
+  --output work_dirs/scene72_native
+```
+
+本次五视评估使用已转换的 image、rpc 和 height 数据，允许自动筛选校正模型。
+
+```bash
+python -m scripts.infer_full_frame \
+  --input data/test_total_frame_sat2world --scene-id 72 \
+  --checkpoint work_dirs/stage4_4090_512_full_100ep/last.pt \
+  --reference-view 3 --height-mode reference-p20 \
+  --correction auto --evaluate --export-ply \
+  --output work_dirs/scene72_eval
+```
+
+- `--input` 指向包含 scene_72 或 scene_072 的根目录。每个 view_i 中放 image_72_i.tif 或名称含 _RGB_ 的卫星影像。优先取 rpc_72_i.txt，缺失时读 TIFF 的 RPC 标签。原始 XYZ 不参加推理。
+- `--height-m`、`--height-dsm`、`--height-mode reference-p20` 三选一。DSM 必须有坐标系，第一波段为椭球高米值，按窗内 17×17 采样的 P20 细化两次。reference-p20 从转换后参考图的 height 真值模拟外部先验，不能当作无真值部署。另加 `--evaluate` 才使用各源图的 height 真值评分。
+- 传入阶段三权重时仅生成几何，省去 `--export-ply`。阶段四自动输出整景高斯分片和渲染，`--export-ply` 额外生成标准 3DGS PLY。冻结 Ω 权重默认位于 weights/vggt_omega_1b_512.pt，程序核对其 SHA256 和 Ω 版本。
+- 不给 `--reference-view` 时按合格位置比例、可用视图数、最低 IoU 选固定参考。默认 `--overlap 0.25`，边缘锚定，窗口均匀分布。`--source-views 4` 是每组上限，允许降到三视。默认每位置最多两种互补组合，最多 32 组补窗。用 `--groups-per-window`、`--max-supplements` 控制。输入和回写后的地面足迹均须满足 checkpoint 的 IoU 门槛。
+- `--holdout 0` 从布窗、估计和融合前排除 view_0。其原始 RPC 用于渲染，RGB 只作渲染对照。每折用独立输出目录。本次留一使用 `--holdout 0 --max-supplements 0 --correction identity`。
+- 默认 `--batch-size 2` 只把相同视数的窗口组一起编码。默认 `--render-tile 512` 控制目标画布分块，虚拟视图边长 `--low-side 1024`。默认 DSM 网格 `--dsm-resolution 0.5`，单位为米。
+- `--encode-only` 到神经网络输出为止。中断后在原命令加 `--resume`，若之前仅编码，去掉 `--encode-only`。程序校验文件路径、大小和修改时间、RPC 文本、精度与布窗签名，重用已原子写入的窗口预测。校正、融合、渲染重新计算。独立实验请使用不同输出目录。
+- 目前需要 CUDA。窗口编码和投影分批执行，主存保留各视图完整栅格，显存保留合并后的高斯和当前相机投影。降低 render-tile 只能减少部分峰值。在更大幅面上应预估主存、显存和磁盘，不能据 2048 样例推断可容纳任意幅面。整景 RPC 拟合不通过会停止，避免用未验证的近似投影。
+
+## 2. 训练方式
+
+```bash
+python -m scripts.stage4_3dgs \
+  --config default_configs/enu_stage4_3dgs_512_full_4090.yaml \
+  --data-root data/test_total_frame_sat2world --all-scenes --crops-per-scene 2 \
+  --init-from work_dirs/stage4_4090_512_full_100ep/last.pt \
+  --affine-sampling full-frame --guided-crops --gpu-render-coverage \
+  --epochs 1 --workers 0 --work-dir work_dirs/scene72_joint_smoke
+```
+
+该命令用于检验管线。正式训练换成训练集和独立输出目录，测试场景不要混入训练集。需要让几何学习新扰动时使用联合训练，避免添加 `--gaussian-head-only`。启用 rpc_refit 的新训练默认使用 full-frame。旧采样可用 `--affine-sampling legacy`。阶段一至三走 scripts.phase1_match，阶段四走 scripts.stage4_3dgs。精确续训沿用已有策略，没有此字段的旧检查点沿用 legacy。改变策略请用新目录和 `--init-from`。测试及验证集保持原协议。
+
+每次取训练样本按种子、游标和观测编号抽取，首视图恒为单位阵。其余每视独立在整幅图上定义 D。平移取随机方向，线性部分使用随机 2×2 矩阵，按从图心到四角的最大位移归一。下表各范围单位均为像素。
+
+|类别|抽样概率|图心平移模长|线性项最大角点位移|
+|---|---:|---:|---:|
+|无扰动|10%|0|0|
+|小扰动|20%|0–3|0–1|
+|平移为主|50%|3–8|0–2|
+|混合仿射|15%|2–6|1–4|
+|较强线性项|5%|1–4|3–6|
+
+D 的角点总位移不超过 10 px，逆矩阵受模型输出范围约束，本次为 11 px。原图坐标按行、列排列。若 D(p)=Lp+t，窗原点为 o，则局部扰动为 Lp+t+(L−I)o，训练标签取其逆。RGB 仅作整数裁切，使用扰动后的映射重拟合局部 ENU RPC，重建两种尺度的射线。全幅矩阵仅存元数据，不传给模型。不同样本仍独立抽样，同一场景跨 step 不固定一套矩阵。旧 3–10 px 下限只在 legacy 中保留。对 2048 方图随机抽样 5000 次，约 32.86% 的局部窗最大位移低于 3 px，中位数为 4.22 px。混合比例是本次设计选择，尚未用传感器误差统计标定。
+
+## 3. 输出和判读
+
+- run.json 记录场景 ENU 原点、整景 RPC 拟合误差、布窗方案和缓存签名。coverage_i.png 为布窗计数，最终覆盖以 geometry/view_i/support.tif 为准。windows.jsonl 记录每组的来源、局部校正及排除原因。
+- calibration.json 记录原 RPC 引用、候选矩阵、最终 applied、inverse、9×9 位移场。像方正向顺序为原 RPC 投影后左乘 applied。单位阵模式 identity 和只估计不应用的 estimate 都保留原相机。translation 只求平移，center、grid、hybrid 分别使用中心点、5×5 网格、中心加权网格。重复位置权重归一，Huber 迭代估计。独立位置不足 6、跨度或象限不足、条件数过大时降级为平移。
+- auto 用独立 SIFT 三视轨迹，两视交会后预测剩余一视。至少 24 条有效观测、覆盖 4 个空间格，中位数至少改善 0.2 px 且改善 10%，P90 恶化不超过 0.1 px，再做多相机联合复核。证据不足或联合复核失败会保留原相机。此检查衡量相对一致性，无法单独识别公共绝对偏差。参考相机和留出相机始终保留原始投影。
+- 统一校正回写到各自的窗坐标，复用解码的 Up 与 XY 偏移做一次反投影，经 ECEF 转至场景 ENU。融合以窗内权重最大的有效点作锚，偏差大于等于 2 m 的点权重为零。跨视支持要求往返误差不超过 3 px、空间距离不超过 2 m。潜在遮挡单独处理。高斯按同源像素去重，旋转四元数，按局部视图密度补偿光学厚度。
+- geometry/view_i 下有椭球高、场景 ENU 点图和支持栅格。support.tif 六个波段为有效标记、融合贡献数、跨视支持数、冲突数、相对锚点的加权 RMS 距离及自身回投误差。geometry 下有场景 ENU 彩色点云和 UTM DSM，DSM 取有跨视支持且支持票不低于冲突票的点中各网格最高高程，同时输出计数。高程单位均为米，未覆盖区域为 NoData。
+- gaussians/view_i.npz 保存 14 列属性和源像素，定义见 format.json。renders 下包括每个原生卫星视角、相对水平面 20° 和 45° 各四个方向及一个俯视图。每张图同时输出 alpha、场景 Up 和排序深度。卫星深度为全局最高 Up 加 1 再减当前 Up，针孔深度为相机 z。只在真实目标图的有效像素上计算渲染指标，未覆盖区域计入误差。
+- report.md 供浏览，summary.json、geometry.json 和 calibration.json 供数值分析。XY 与 XYZ 真值由原始 RPC 和 height 反算，无法独立检验原 RPC 的绝对定位精度。
+
+## 4. 本机验收
+
+本次用原阶段四 work_dirs/stage4_4090_512_full_100ep/last.pt 测试推理。另用阶段三 weights/stage3_enu_ray_relative_normal_finetune_100ep/last.pt 直接读取原始内嵌 RPC，给定 h = −22 m，自选参考 3，50 组均完成。阶段三、四的训练短测各完成两次更新，阶段三在第一步后退出再从游标 1 恢复到第二步，阶段四重新启动后恢复到已完成的游标 2。短测只验证训练链路，尚未证明重新训练后的泛化收益。
+
+五视样例每张图 2048×2048。固定参考 3，25 个规则位置，50 组基础窗，32 组补窗，使用 reference-p20。auto 分支一组补窗校正后的 IoU 为 0.799397，已剔除。保留组最低 IoU 在校正前后分别为 0.80057 和 0.80043。五视有效覆盖率依次为 90.01%、99.07%、91.39%、100%、99.31%。以下按各自有效像素加权汇总，两组有效掩码略有不同。
+
+|整景策略|融合组|高程 MAE|XY 平均距离|XYZ 平均距离|高斯数|
+|---|---:|---:|---:|---:|---:|
+|identity|82|1.442 m|0.380 m|1.498 m|20,062,477|
+|auto|81|1.441 m|0.436 m|1.532 m|20,052,074|
+
+原始数据上 auto 选择 view_0 平移和 view_4 中心拟合，另外三视保留单位阵。独立轨迹中位残差分别从 1.56、3.16 降到 1.26、2.02 px，但按原 RPC 生成的 XY 误差上升。若已确认原 RPC 是校准基准，优先使用 identity。auto 生成 12,539,342 个体素点、5 张原生卫星视图和 9 张虚拟视图，含 PLY 的缓存重放耗时 163 s，CUDA 峰值分配 6781 MiB。原生相机回渲染 PSNR 为 15.74–22.78 dB。独立留出 view_0 后使用另外四视重建，目标覆盖 89.80%，PSNR 14.77 dB，SSIM 0.5401。该分数包含未覆盖的边缘，视角间色差、树冠与立面欠清晰仍是限制。
+
+另一次对四张非参考整图注入已知扰动，重新规划 50 组窗口。view_0 包含剪切和缩放，其他三视为平移。按 41×41 原图格网计算校正后相对于注入前的误差。单位阵平均 5.768 px，自动选择 1.889 px，P95 为 3.499 px，中心、网格、混合六参分别为 1.896、1.902、1.897 px。自动选择在此例保留四个平移候选。view_4 仍残留 3.50 px。单例无法证明某种估计器普遍最优。使用以下命令复现实验。
+
+```bash
+SAT2WORLD_FULL_FRAME_CHECKPOINT=work_dirs/stage4_4090_512_full_100ep/last.pt \
+  python -m pytest -q -s tests/test_enu_full_frame.py tests/test_enu_full_frame_checkpoint.py
+```
+
+方案中的更广泛研究项仍需单独验证，包括多场景、多种子、弱非仿射偏差、逐视留一、不同重叠率和独立测量控制点。当前固定参考策略不会对缺少共同参考的区域强行换基准。现有实现对重叠区域使用稳健锚点融合，未做完整的多峰曲面聚类。低视角只能渲染卫星输入提供的表面信息。

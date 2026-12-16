@@ -1,0 +1,289 @@
+"""Full-frame assembly, diagnostics and native/virtual views."""
+from copy import deepcopy
+import json
+import time
+
+import numpy as np
+from PIL import Image
+import rasterio
+import torch
+
+from dataset.io import read_height_tif, read_image_tif
+from geometry.enu_scene_calibration import calibrate
+from geometry.enu_mosaic import check_views, merge_windows
+from geometry.phase1_geometry import ecef, unproject
+from dataset.phase1_dataset import cached_rpc
+from scripts.phase1_match import atomic_json
+
+
+def write_map(path, image, **geo):
+    arr = np.asarray(image, np.float32)
+    if arr.ndim == 2:
+        arr = arr[..., None]
+    with rasterio.open(path, "w", driver="GTiff", width=arr.shape[1], height=arr.shape[0], count=arr.shape[2],
+                       dtype="float32", nodata=np.nan, tiled=True, compress="deflate", predictor=3, **geo) as dst:
+        dst.write(arr.transpose(2, 0, 1))
+
+
+def preview(path, arr):
+    Image.fromarray(np.clip(np.nan_to_num(arr)*255+.5, 0, 255).astype(np.uint8)).save(path)
+
+
+def elevation(path, z):
+    import cv2
+    good = np.isfinite(z)
+    if not good.any():
+        return
+    lo, hi = np.quantile(z[good], [.02, .98])
+    color = cv2.applyColorMap((np.clip(np.nan_to_num((z-lo)/max(.01, hi-lo)), 0, 1)*255).astype("uint8"),
+                              cv2.COLORMAP_TURBO)
+    color[~good] = 0
+    Image.fromarray(color[:, :, ::-1]).save(path)
+
+
+def ply(path, points, rgb):
+    data = np.empty(len(points), dtype=[("xyz", "<f4", 3), ("rgb", "u1", 3)])
+    data["xyz"] = points
+    data["rgb"] = np.clip(rgb*255, 0, 255)
+    with path.open("wb") as f:
+        f.write(("ply\nformat binary_little_endian 1.0\nelement vertex %d\n" % len(points) +
+                 "property float x\nproperty float y\nproperty float z\nproperty uchar red\n"
+                 "property uchar green\nproperty uchar blue\nend_header\n").encode())
+        data.tofile(f)
+
+
+def truth_metrics(view, frame, xyz, mask, heights, device):
+    """Reconstruct independent truth from the original RPC and ellipsoid heights, never A_use."""
+    rpc = deepcopy(cached_rpc(view.rpc_path))
+    rpc.to_gpu(device)
+    valid = torch.from_numpy(mask).to(device)
+    pred = torch.from_numpy(xyz).to(device)
+    z = heights.to(device)
+    center = frame.center_ecef.to(device)
+    rotation = frame.rotation.to(device)
+    chunks = []
+    for rc in valid.nonzero().split(131072):
+        if not len(rc):
+            continue
+        idx = tuple(rc.T)
+        world, ok, _ = unproject(rpc, rc.double(), z[idx], torch.eye(3, dtype=torch.double, device=device),
+                                 tolerance=.003)
+        truth = (ecef(world)-center) @ rotation.T
+        chunks.append((pred[idx]-truth)[ok])
+    if not chunks:
+        return {}
+    diff = torch.cat(chunks)
+    if not len(diff):
+        return {}
+    return dict(xyz_evaluated=len(diff), xy_mae_m=float(diff[:, :2].norm(dim=1).mean()),
+                xyz_mae_m=float(diff.norm(dim=1).mean()), up_mae_m=float(diff[:, 2].abs().mean()),
+                xyz_p95_m=float(diff.norm(dim=1).quantile(.95)))
+
+
+def export_geometry(out, work, views, frame, args, device):
+    from pyproj import Transformer
+    root = out/"geometry"
+    root.mkdir(exist_ok=True)
+    lat, lon = frame.origin[:2].tolist()
+    epsg = (32600 if lat >= 0 else 32700) + min(60, int((lon+180)//6)+1)
+    transformer = Transformer.from_crs(4326, epsg, always_xy=True)
+    reports, cloud, colors, utm = {}, [], [], []
+    for i, v in work.items():
+        good = v["valid"]
+        print(f"[geometry] exporting view {i}", flush=True)
+        directory = root/f"view_{i}"
+        directory.mkdir(exist_ok=True)
+        xyz = v["xyz"]
+        height = np.full(good.shape, np.nan, np.float32)
+        info = reports[i] = {"coverage": float(good.mean()), "confirmed": float((v["hits"] > 0).mean())}
+        if good.any():
+            pts = torch.from_numpy(xyz[good])
+            geo = torch.cat([frame.to_geodetic(chunk) for chunk in pts.split(262144)]).numpy()
+            height[good] = geo[:, 2]
+            trusted = (v["hits"] > 0) & (v["hits"] >= v["conflicts"])
+            valid_geo = geo[trusted[good]]
+            east, north = transformer.transform(valid_geo[:, 1], valid_geo[:, 0])
+            utm.append(np.column_stack((east, north, valid_geo[:, 2])))
+            cloud.append(xyz[trusted])
+            colors.append(read_image_tif(views[i].image_path).permute(1, 2, 0).numpy()[trusted])
+            finite = v["reprojection"][np.isfinite(v["reprojection"])]
+            if len(finite):
+                info["self_reprojection_mae_px"] = float(finite.mean())
+            overlap = good & (v["count"] > 1)
+            if overlap.any():
+                info["overlap_deviation_m"] = float(v["spread"][overlap].mean())
+            if args.evaluate:
+                gt, valid = read_height_tif(views[i].height_path)
+                mask = good & valid[0].bool().numpy()
+                if mask.any():
+                    info.update(truth_metrics(views[i], frame, xyz, mask, gt[0], device))
+                    error = height-gt[0].numpy()
+                    error[~mask] = np.nan
+                    info.update(height_mae_m=float(np.abs(error[mask]).mean()),
+                                height_rmse_m=float(np.sqrt(np.square(error[mask]).mean())),
+                                height_p95_m=float(np.quantile(np.abs(error[mask]), .95)), evaluated=int(mask.sum()))
+                    write_map(directory/"height_error_m.tif", error)
+                    preview(directory/"height_abs_error.png", np.abs(error)/5)
+        write_map(directory/"height_ellipsoid_m.tif", height)
+        write_map(directory/"points_enu.tif", np.where(good[..., None], xyz, np.nan))
+        write_map(directory/"support.tif", np.stack([good, v["count"], v["hits"], v["conflicts"],
+                                                     v["spread"], v["reprojection"]], -1))
+        elevation(directory/"height.png", height)
+        preview(directory/"confirmed.png", v["hits"] > 0)
+    if not cloud or not sum(map(len, cloud)):
+        return reports, {"confirmed_points": 0}
+    points, color, coords = map(np.concatenate, (cloud, colors, utm))
+    res = args.dsm_resolution
+    x0 = np.floor(coords[:, 0].min()/res)*res
+    y0 = (np.floor(coords[:, 1].max()/res)+1)*res
+    cols = np.floor((coords[:, 0]-x0)/res).astype(int)
+    rows = np.floor((y0-coords[:, 1])/res).astype(int)
+    shape = (rows.max()+1, cols.max()+1)
+    if int(shape[0])*int(shape[1]) > 100_000_000:
+        raise ValueError("DSM grid exceeds 100M cells, increase --dsm-resolution")
+    z = np.full(shape, -np.inf)
+    np.maximum.at(z, (rows, cols), coords[:, 2])
+    z[~np.isfinite(z)] = np.nan
+    counts = np.bincount(rows*shape[1]+cols, minlength=np.prod(shape)).reshape(shape)
+    geo = dict(crs=f"EPSG:{epsg}", transform=rasterio.transform.from_origin(x0, y0, res, res))
+    write_map(root/"dsm_ellipsoid_m.tif", z, **geo)
+    write_map(root/"dsm_count.tif", counts, **geo)
+    elevation(root/"dsm.png", z)
+    # Keep distinct elevation layers at the same E,N. Average only within a small 3D voxel.
+    voxels = np.floor((points-points.min(0))/max(.15, res*.6)).astype(np.int64)
+    keys = np.ravel_multi_index(voxels.T, voxels.max(0)+1)
+    _, labels = np.unique(keys, return_inverse=True)
+    labels = labels.reshape(-1)
+    n = np.bincount(labels)
+    def reduce(values):
+        return np.stack([np.bincount(labels, weights=v)/n for v in values.T], axis=-1)
+    ply(root/"cloud_enu.ply", reduce(points), reduce(color))
+    return reports, {"confirmed_points": len(points), "voxels": len(n), "epsg": epsg, "resolution_m": res}
+
+
+def assemble_field(work, options, out, device):
+    root = out/"gaussians"
+    root.mkdir(exist_ok=True)
+    parts = []
+    for i, v in work.items():
+        attr = v.pop("attrs")
+        use = v["valid"] & (attr[..., 7] > 0)
+        # Preserve single-view boundaries. Reject points contradicted by multiple
+        # other views when no view confirms their depth.
+        use &= (v["hits"] > 0) | (v["conflicts"] < 2)
+        centers = v["xyz"] if options["center"] == "final" else v["ray"]
+        values = np.concatenate((centers[use], attr[use]), -1)
+        budget = options.get("opacity_reference_budget")
+        if budget is not None:
+            count = v["density"][use].astype(np.float32)
+            reference = np.minimum(budget, count*options["opacity_reference_side"]**2)
+            factor = np.minimum(1., reference/(count*512**2))
+            values[:, 10] = -np.expm1(factor*np.log1p(-values[:, 10].clip(0, 1-1e-6)))
+        np.savez(root/f"view_{i}.npz", gaussians=values, pixel_rc=np.column_stack(np.where(use)).astype(np.int32))
+        parts.append(torch.from_numpy(values))
+    if not sum(map(len, parts)):
+        raise ValueError("empty Gaussian field")
+    atomic_json(root/"format.json", {"coordinates": "scene ENU (m), origin in ../run.json", "quaternion": "wxyz",
+                "columns": ["east", "north", "up", "sx", "sy", "sz", "qw", "qx", "qy", "qz", "alpha", "r", "g", "b"],
+                "pixel_rc": "source pixel centres (row,column), zero based"})
+    return torch.cat(parts).to(device)
+
+
+def render_all(out, field, views, rpcs, corrections, args):
+    from render.full_frame_gaussians import render_scene
+    from render.enu_gaussians import low_angle_camera
+    rows = {}
+    def render(name, camera, hw, view=None, heldout=False):
+        print(f"[render] {name} {hw}", flush=True)
+        directory = out/"renders"/name
+        directory.mkdir(exist_ok=True, parents=True)
+        result = render_scene(field, camera, hw, args.render_tile)
+        if not np.isfinite(result).all():
+            raise ValueError(f"non-finite render at {name}")
+        rgb, alpha = result[..., :3], result[..., 5]
+        preview(directory/"rgb.png", rgb)
+        preview(directory/"alpha.png", alpha)
+        write_map(directory/"up_depth_m.tif", np.where(alpha[..., None] > .05, result[..., 3:5], np.nan))
+        row = rows[name] = dict(coverage=float((alpha>.05).mean()))
+        if view:
+            import cv2
+            target, good = read_image_tif(view.image_path, return_valid_mask=True)
+            target = target.permute(1, 2, 0).numpy()
+            good = good.numpy()
+            error = rgb-target
+            preview(directory/"comparison.png", np.concatenate((target, rgb, np.abs(error)*3), axis=1))
+            if good.any():
+                # Evaluate on a fixed mask, including visible failures and missing coverage.
+                blur = lambda x: cv2.GaussianBlur(x, (11, 11), 1.5)
+                x, y = blur(rgb), blur(target)
+                ssim = ((2*x*y+.01**2)*(2*(blur(rgb*target)-x*y)+.03**2) /
+                        ((x*x+y*y+.01**2)*(blur(rgb*rgb)+blur(target*target)-x*x-y*y+.03**2)))
+                # Only neighbour pairs whose two original pixels are valid.
+                gradients = [np.abs(np.diff(error, axis=1))[good[:, 1:] & good[:, :-1]],
+                             np.abs(np.diff(error, axis=0))[good[1:] & good[:-1]]]
+                gradients = [float(x.mean()) for x in gradients if x.size]
+                row.update(heldout=heldout, psnr=float(-10*np.log10(max(1e-12, np.square(error[good]).mean()))),
+                           ssim=float(ssim[good].mean()), mae=float(np.abs(error[good]).mean()),
+                           gradient_mae=float(np.mean(gradients)) if gradients else None)
+        else:
+            row.update(K_512=camera.K.tolist(), w2c=camera.w2c.tolist())
+    for i, view in views.items():
+        camera = (rpcs[i], torch.from_numpy(corrections.get(i, np.eye(3))))
+        render(f"satellite_{i}", camera, view.full_hw, view, i in args.holdout)
+    bounds = torch.stack((field[:, :3].amin(0), field[:, :3].amax(0)))
+    for angle in (20, 45, 90):
+        for az in ([0] if angle == 90 else [0, 90, 180, 270]):
+            camera = low_angle_camera(bounds, angle, azimuth_deg=az)
+            render(f"e{angle}_a{az}", camera, (args.low_side,)*2)
+    return rows
+
+
+def reconstruct(model, cfg, kind, device, precision, args, all_views, views, groups, observations,
+                frame, ref, rpcs, start):
+    out = args.output
+    print("[calibrate] fitting full-frame affines", flush=True)
+    corrections, calibration = calibrate(views, ref, observations, rpcs, args.correction)
+    atomic_json(out/"calibration.json", calibration)
+    print("[calibrate]", {i: v["selected"] for i, v in calibration.items()}, flush=True)
+    usable = [g for g in groups if "failure" not in g]
+    work = merge_windows(model, cfg, kind == "gaussians", usable, views, corrections, frame, device, precision, out/"cache")
+    (out/"windows.jsonl").write_text("".join(json.dumps(g)+"\n" for g in groups))
+    usable = [g for g in usable if "failure" not in g]
+    if not usable:
+        raise ValueError("all groups failed corrected footprint checks, see windows.jsonl")
+    check_views(work, rpcs, corrections, device)
+    reports, scene = export_geometry(out, work, views, frame, args, device)
+    summary = dict(views=reports, scene=scene, groups=len(usable), failed=len(groups)-len(usable),
+                   min_iou=min(g["iou"] for g in usable), min_corrected_iou=min(g["corrected_iou"] for g in usable))
+    atomic_json(out/"geometry.json", summary)
+    if kind == "gaussians":
+        field = assemble_field(work, cfg["stage4"], out, device)
+        if args.export_ply:
+            from render.enu_gaussian_io import _write_ply
+            x = field.cpu().numpy()
+            _write_ply(out/"gaussians"/"scene.ply", dict(means=x[:, :3], scales=x[:, 3:6],
+                                                       quats=x[:, 6:10], alpha=x[:, 10], rgb=x[:, 11:]))
+            del x
+        summary.update(gaussians=len(field), renders=render_all(out, field, all_views, rpcs, corrections, args))
+    summary["elapsed_s"] = time.monotonic()-start
+    summary["peak_cuda_mib"] = torch.cuda.max_memory_allocated()/2**20
+    atomic_json(out/"summary.json", summary)
+    lines = [f"# 场景 {args.scene_id} 整景推理", "", f"参考视图为 {ref}，完成 {len(usable)}/{len(groups)} 组。",
+             f"融合窗口最小 IoU 在校正前为 {summary['min_iou']:.4f}，校正后为 {summary['min_corrected_iou']:.4f}。",
+             f"高程先验为 {args.height_mode or args.height_dsm or args.height_m}。", "",
+             "| 视图 | 校正 | 有效覆盖 | 多视确认覆盖 | 高程 MAE (m) | XY MAE (m) | XYZ MAE (m) | 高程图 |",
+             "|---|---|---:|---:|---:|---:|---:|---|"]
+    for i, v in reports.items():
+        scores = " | ".join(f"{v[key]:.3f}" if key in v else "—" for key in ("height_mae_m", "xy_mae_m", "xyz_mae_m"))
+        lines.append(f"| {i} | {calibration[i]['selected']} | {v['coverage']:.2%} | {v['confirmed']:.2%} | "
+                     f"{scores} | [查看](geometry/view_{i}/height.png) |")
+    if scene["confirmed_points"]:
+        lines += ["", "[整景点云](geometry/cloud_enu.ply) · [DSM](geometry/dsm.png)"]
+    for name, row in summary.get("renders", {}).items():
+        label = "留出" if row.get("heldout") else "回渲染" if "psnr" in row else "合成视角"
+        lines += ["", f"### {name} · {label}", f"覆盖率 {row['coverage']:.2%}"]
+        if "psnr" in row:
+            lines.append(f"PSNR {row['psnr']:.2f} dB，SSIM {row['ssim']:.4f}")
+        lines.append(f"![{name}](renders/{name}/rgb.png)")
+    (out/"report.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
+    print(f"[done] {out}/report.md ({summary['elapsed_s']:.1f}s)", flush=True)
