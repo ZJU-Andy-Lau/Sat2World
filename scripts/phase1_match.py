@@ -20,6 +20,7 @@ import time
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import yaml
 from torch.distributed.elastic.multiprocessing.errors import record as elastic_record
 
@@ -1081,6 +1082,15 @@ def _main(args, cleanup):
     validate_config(cfg)
     if args.max_updates is not None and args.max_updates < 1:
         raise ValueError("max updates must be positive")
+    if world_size > 1:
+        if is_main_process():
+            print(f"[startup] Checking NCCL CUDA all-reduce across {world_size} ranks", flush=True)
+        probe = torch.ones(1, device=device)
+        dist.all_reduce(probe)
+        if probe.item() != world_size:
+            raise RuntimeError(f"NCCL CUDA all-reduce returned {probe.item()}, expected {world_size}")
+        if is_main_process():
+            print("[startup] NCCL CUDA all-reduce passed", flush=True)
     torch.set_num_threads(min(4, torch.get_num_threads()))
     seed = int(cfg["seed"])
     if distributed:
@@ -1137,7 +1147,7 @@ def _main(args, cleanup):
               f"{len(train_samples)} crops per epoch and {len(val_samples)} validation observations", flush=True)
     if not torch.cuda.is_available():
         raise RuntimeError("training requires CUDA")
-    precision = resolve_precision(device, args.precision) if distributed else "bf16"
+    precision = resolve_precision(device, args.precision, control_group=control_group) if distributed else "bf16"
     if not distributed and not torch.cuda.is_bf16_supported():
         raise RuntimeError("Use --distributed --precision auto on GPUs without BF16 support")
     execution = {"version": 1, "world_size": get_world_size(), "precision": precision} if distributed else None

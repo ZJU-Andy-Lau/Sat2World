@@ -61,19 +61,23 @@ def primary_result(function, *, group=None):
     return value
 
 
-def resolve_precision(device, requested):
+def resolve_precision(device, requested, *, control_group=None):
     if device.type != "cuda":
         if requested not in ("auto", "fp32"):
             raise ValueError("mixed precision ENU training requires CUDA")
         return "fp32"
+    if requested in ("fp16", "fp32"):
+        return requested
     native_bf16 = torch.cuda.get_device_capability(device)[0] >= 8 and torch.cuda.is_bf16_supported()
-    ranks = torch.tensor(int(native_bf16), device=device)
     if get_world_size() > 1:
-        dist.all_reduce(ranks, op=dist.ReduceOp.MIN)
-    if requested == "bf16" and not bool(ranks):
+        flag_device = "cpu" if control_group is not None else device
+        ranks = torch.tensor(int(native_bf16), device=flag_device)
+        dist.all_reduce(ranks, op=dist.ReduceOp.MIN, group=control_group)
+        native_bf16 = bool(ranks)
+    if requested == "bf16" and not native_bf16:
         raise ValueError("BF16 requires native support on every rank. Use --precision auto or fp16.")
     if requested == "auto":
-        return "bf16" if bool(ranks) else "fp16"
+        return "bf16" if native_bf16 else "fp16"
     return requested
 
 

@@ -292,6 +292,32 @@ class DistributedENUTest(unittest.TestCase):
         with patch.object(torch.cuda, "device_count", return_value=0):
             check_single_node(1)
 
+    def test_explicit_fp16_and_fp32_need_no_precision_collective(self):
+        device = torch.device("cuda:0")
+        with (patch.object(enu_ddp, "get_world_size", return_value=4),
+              patch.object(torch.cuda, "get_device_capability") as capability,
+              patch.object(dist, "all_reduce") as reduce):
+            self.assertEqual(enu_ddp.resolve_precision(device, "fp16"), "fp16")
+            self.assertEqual(enu_ddp.resolve_precision(device, "fp32"), "fp32")
+            capability.assert_not_called()
+            reduce.assert_not_called()
+
+    def test_precision_negotiation_uses_cpu_control_group(self):
+        device, control = torch.device("cuda:0"), object()
+
+        def min_rank_flag(flag, *, op, group):
+            self.assertEqual((flag.device.type, flag.item(), op), ("cpu", 1, dist.ReduceOp.MIN))
+            self.assertIs(group, control)
+            flag.zero_()
+
+        with (patch.object(enu_ddp, "get_world_size", return_value=4),
+              patch.object(torch.cuda, "get_device_capability", return_value=(8, 0)),
+              patch.object(torch.cuda, "is_bf16_supported", return_value=True),
+              patch.object(dist, "all_reduce", side_effect=min_rank_flag)):
+            self.assertEqual(enu_ddp.resolve_precision(device, "auto", control_group=control), "fp16")
+            with self.assertRaisesRegex(ValueError, "every rank"):
+                enu_ddp.resolve_precision(device, "bf16", control_group=control)
+
     def test_global_tail_and_restart_cursor(self):
         self.assertEqual(list(SceneCursors(0, 5, 2, 3, 0)), [0, 3, 5, 8])
         self.assertEqual(list(SceneCursors(0, 5, 2, 3, 2)), [2, 4, 7, 9])

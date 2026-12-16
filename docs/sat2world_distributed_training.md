@@ -155,7 +155,7 @@ tensorboard --logdir "$RUN_DIR/tensorboard" --host 127.0.0.1 --port 6010
 
 阶段三法向配置的文件名为 default_configs/enu_stage3_normal_finetune_4090.yaml。配置文件的存在性和格式在启动分布式通信前检查。torchrun 报 exitcode -11 表示某个进程收到了 SIGSEGV，应结合该进程更早的日志定位。其他进程收到的 SIGTERM 是退出收尾。
 
-可在新工作目录先用 --workers 0 --max-updates 2，启动器用 --max-restarts=0，并在命令前设置 PYTHONFAULTHANDLER=1 NCCL_DEBUG=INFO。启动日志标出通信、数据索引、权重核验和 DDP 参数同步的边界。通过两次更新以后，可逐步调高预取线程数，再运行完整预算。 [NCCL 官方故障排查](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html)
+阶段一至三在数据索引前执行一次 CUDA all-reduce，成功时打印 `[startup] NCCL CUDA all-reduce passed`。Gloo 对象组创建成功只说明 CPU 通信已就绪。首次 CUDA all-reduce 可以触发 NCCL 通信器初始化。可在新工作目录先用 --workers 0 --max-updates 2，启动器用 --max-restarts=0，并在命令前设置 PYTHONFAULTHANDLER=1 NCCL_DEBUG=INFO。通过两次更新以后，可逐步调高预取并发，再运行完整预算。 [NCCL 官方故障排查](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html)
 
 测速时可保持同一配置，分别用 --workers 0、2 或 4 跑相同长度的短作业。--workers 是每个 rank 的预取线程数。对比跨过首批启动和可视化后的更新中位耗时。TensorBoard 的 train/update/runtime/max_input_wait_seconds 记录一次更新内最慢 rank 等待输入的累计时间，report_sync_seconds 记录 rank 0 等待各 rank 汇总日志的时间，两项也写入 events.jsonl。开启预取后，已与 GPU 重叠的准备时间会从输入等待中消失。更新耗时包含裁块等待、前后向和同步，checkpoint 写盘发生在打印之后。
 
@@ -178,6 +178,8 @@ dist.destroy_process_group()
 ~~~
 
 如果探针失败，保留 NCCL 日志与 nvidia-smi topo -m、df -h /dev/shm、python -m torch.utils.collect_env 的输出，用于核对驱动、设备拓扑和容器配置。
+
+同一节点的探针在 P2P 初始化附近崩溃时，可以先仅设置 `NCCL_CUMEM_ENABLE=0` 重跑以测试分配路径。若仍失败，再另外设置 `NCCL_P2P_DISABLE=1`，检查绕开 GPU 直连后是否通过。将通过探针的最小环境变量组合用于训练。禁用 P2P 可能降低跨卡通信带宽。 [NCCL 环境变量说明](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2215/user-guide/docs/env.html)
 
 ## 本次验收
 

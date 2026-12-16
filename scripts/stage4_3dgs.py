@@ -997,7 +997,7 @@ def _distributed_main(args, cfg, stack):
         return
     if device.type != "cuda":
         raise RuntimeError("stage-four distributed training needs one CUDA GPU per rank for gsplat")
-    precision = resolve_precision(device, args.precision)
+    precision = resolve_precision(device, args.precision, control_group=control)
     execution = {"version": 1, "world_size": get_world_size(), "precision": precision}
     weights = args.omega_weights.resolve(strict=True)
     if is_main_process():
