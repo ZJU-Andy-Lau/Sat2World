@@ -83,6 +83,15 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
     def encode(self, inputs, *, return_local=False):
         return self._encode(inputs, None, dense_geometry=True, return_local=return_local)[0]
 
+    def encode_surfaces(self, inputs, *, return_local=False, return_features=False):
+        """Batch the shared neural layers of equal-view scenes before scene-local RPC projection."""
+        encoded = self.encode(inputs, return_local=return_local)
+        decoded = self.decode_surface(encoded[2], encoded[1], ray_inputs=inputs, return_features=return_features)
+        batch, views = inputs["images"].shape[:2]
+        decoded = tuple(value.unflatten(0, (batch, views)) for value in decoded)
+        return [(tuple(value[i:i + 1] for value in encoded), tuple(value[i] for value in decoded))
+                for i in range(batch)]
+
     def decode_surface(self, dense_tokens, fine, *, ray_inputs=None, return_features=False):
         # Preserve forward activations while reducing the new task's gradient into the warm-started backbone.
         scale = self.dense_backbone_grad

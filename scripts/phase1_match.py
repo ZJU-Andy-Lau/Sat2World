@@ -38,7 +38,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--affine-sampling", choices=("legacy", "full-frame"), help="Training only. New RPC-refit runs default to full-frame")
     parser.add_argument("--config", default="default_configs/phase1_match_4090.yaml")
-    parser.add_argument("--data-root", required=True)
+    parser.add_argument("--data-root")
+    parser.add_argument("--h5-data", type=Path, help="Packaged stage-three dataset for --all-scenes training")
     parser.add_argument("--val-root")
     parser.add_argument("--merge-val-into-train", action="store_true",
                         help="Use --val-root as additional training data and disable validation")
@@ -67,12 +68,21 @@ def parse_args():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--max-updates", type=int, help="Override this invocation's stopping point only")
     parser.add_argument("--epochs", type=int, help="Override the configured epoch budget")
-    parser.add_argument("--accumulate-steps", type=int, help="Override microsteps per optimizer update on each rank")
+    parser.add_argument("--batch-size", type=int, help="Stage three: maximum scenes per forward per GPU")
+    parser.add_argument("--accumulate-steps", type=int,
+                        help="Batches per optimizer update per GPU (one when --batch-size is given without this flag)")
     parser.add_argument("--rgb-only", action="store_true")
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--sanity-only", action="store_true")
     parser.add_argument("--eval-only", action="store_true")
     args = parser.parse_args()
+    if args.data_root is None and args.h5_data is None:
+        parser.error("--data-root or --h5-data is required")
+    if args.h5_data and (args.val_root or args.merge_val_into_train or args.refresh_data_index or args.data_index_cache):
+        parser.error("--h5-data uses the packaged index and does not accept a TIFF index or a separate validation root")
+    if ((args.batch_size is not None and args.batch_size < 1)
+            or (args.accumulate_steps is not None and args.accumulate_steps < 1)):
+        parser.error("--batch-size and --accumulate-steps must be positive")
     if args.eval_only and not args.checkpoint and not args.resume:
         parser.error("--eval-only requires --checkpoint or --resume")
     if args.checkpoint and not args.eval_only:
@@ -514,12 +524,16 @@ def save_example(path, sample, examples):
     canvas.save(path)
 
 
-def run_objective(model, inputs, labels, sample, cfg, *, generator=None, encoded=None, export=False, update=0):
+def run_objective(model, inputs, labels, sample, cfg, *, generator=None, encoded=None, export=False, update=0,
+                  prepared=None):
     if stage3(cfg):
         from loss.enu_stage3_objective import stage3_objective
 
+        decoded = None
+        if prepared is not None:
+            encoded, decoded = prepared
         return stage3_objective(model, inputs, labels, sample["geometry"], cfg,
-                                generator=generator, export=export, encoded=encoded, update=update)
+                                generator=generator, export=export, encoded=encoded, update=update, decoded=decoded)
     if affine_only_stage(cfg):
         from loss.enu_affine_objective import affine_objective
 
@@ -965,7 +979,8 @@ def _main(args, cleanup):
     if not isinstance(cfg, dict):
         raise ValueError(f"Training config must be a mapping: {config_path}")
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    distributed = args.distributed or world_size > 1 or args.precision != "auto"
+    distributed = (args.distributed or world_size > 1 or args.precision != "auto"
+                   or args.batch_size is not None or args.h5_data is not None)
     if distributed:
         check_single_node(world_size)
     if world_size > 1 and int(os.environ.get("RANK", "0")) == 0:
@@ -1044,6 +1059,10 @@ def _main(args, cleanup):
         if args.eval_only:
             raise ValueError("--eval-only requires a validation split")
     geometry_stage = enu and cfg["training_stage"] == "geometry"
+    if (args.batch_size is not None or args.h5_data is not None) and not (online and stage3(cfg)):
+        raise ValueError("--batch-size and --h5-data require online ENU stage-three training")
+    if args.h5_data is not None and not cfg["data"].get("all_scenes"):
+        raise ValueError("--h5-data requires --all-scenes")
     if args.fresh and not geometry_stage:
         raise ValueError("--fresh is for ENU geometry")
     if stage3(cfg) and args.fresh:
@@ -1054,7 +1073,10 @@ def _main(args, cleanup):
         raise ValueError("--init-from is for ENU geometry")
     if args.epochs is not None:
         cfg["train"]["max_epochs"] = args.epochs
-    if args.accumulate_steps is not None:
+    batch_size = args.batch_size or 1
+    if args.batch_size is not None:
+        cfg["train"]["accumulate_steps"] = batch_size * (args.accumulate_steps or 1)
+    elif args.accumulate_steps is not None:
         cfg["train"]["accumulate_steps"] = args.accumulate_steps
     validate_config(cfg)
     if args.max_updates is not None and args.max_updates < 1:
@@ -1068,7 +1090,7 @@ def _main(args, cleanup):
         np.random.seed(seed)
         random.seed(seed)
     if distributed and is_main_process():
-        print(f"[startup] Indexing training data at {args.data_root}", flush=True)
+        print(f"[startup] Indexing training data at {args.h5_data or args.data_root}", flush=True)
     if enu:
         from dataset.enu_dataset import prepare_enu_samples
 
@@ -1080,12 +1102,20 @@ def _main(args, cleanup):
             index_scenes = partial(load_or_build_scene_index,
                                    cache_dir=args.data_index_cache or Path("work_dirs/enu_data_index"),
                                    refresh=args.refresh_data_index)
-            train_samples, val_samples, manifest = primary(
-                lambda: prepare_epoch_enu_samples(
+            def prepare_online():
+                archive = None
+                if args.h5_data is not None:
+                    from dataset.h5_data import H5Data
+
+                    archive = H5Data(args.h5_data)
+                    print(f"[startup][h5-data] Loaded packaged index for {len(archive.scenes)} scenes", flush=True)
+                return prepare_epoch_enu_samples(
                     args.data_root, args.val_root, data_cfg, seed, index_scenes=index_scenes,
                     source_fingerprint=args.dataset_fingerprint or ("stat" if distributed else "sha256"),
+                    archive=archive,
                 )
-            )
+
+            train_samples, val_samples, manifest = primary(prepare_online)
         else:
             train_samples, val_samples, manifest = prepare_enu_samples(
                 args.data_root, args.val_root, data_cfg, seed, args.rpc_cache,
@@ -1111,6 +1141,8 @@ def _main(args, cleanup):
     if not distributed and not torch.cuda.is_bf16_supported():
         raise RuntimeError("Use --distributed --precision auto on GPUs without BF16 support")
     execution = {"version": 1, "world_size": get_world_size(), "precision": precision} if distributed else None
+    if batch_size > 1:
+        execution["batch_size"] = batch_size
     weights = Path(args.omega_weights).expanduser().resolve(strict=True)
     if distributed and is_main_process():
         print(f"[startup] Verifying frozen Omega weights at {weights}", flush=True)
@@ -1154,7 +1186,8 @@ def _main(args, cleanup):
                 raise ValueError("training resume requires the original configuration and sample manifest")
             saved_execution = state.get("distributed", {}).get("execution")
             if saved_execution != execution:
-                raise ValueError("resume requires the original trainer, world size and precision; use --init-from to start a new run")
+                raise ValueError("resume requires the original trainer, world size, precision and batch size; "
+                                 "use --init-from to start a new run")
     if distributed and is_main_process():
         print(f"[startup] Loading model with {precision} autocast", flush=True)
     if enu and stage3(cfg):
@@ -1202,7 +1235,8 @@ def _main(args, cleanup):
         atomic_json(work / f"{output_prefix}data_manifest.json", manifest)
         atomic_json(work / f"{output_prefix}config.json", cfg)
         atomic_json(work / f"{output_prefix}environment.json",
-                    {**metadata, **immutable, "device": torch.cuda.get_device_name(device), "distributed": execution})
+                    {**metadata, **immutable, "device": torch.cuda.get_device_name(device), "distributed": execution,
+                     "h5_data": str(args.h5_data.resolve()) if args.h5_data else None})
 
     def equivalence_probe():
         if val_samples:
@@ -1262,6 +1296,10 @@ def _main(args, cleanup):
         record({"event": "tensorboard", "log_dir": str(monitor_context.path)})
     with monitor_context as monitor:
         if distributed:
+            if batch_size > 1 and is_main_process():
+                print(f"[startup] Up to {batch_size} equal-view scenes per forward per GPU, "
+                      f"{options['accumulate_steps']} scenes per update per GPU", flush=True)
+
             def validation():
                 validate(model, val_samples, cfg, device, work, progress["step"], "validation",
                          monitor=monitor, cursor=progress["cursor"], precision=precision)
@@ -1281,7 +1319,10 @@ def _main(args, cleanup):
                               objective=run_objective, to_device=to_device, errors=_distributed_scene_errors,
                               checkpoint=checkpoint, record=record, precision=precision, scaler=scaler,
                               workers=args.workers, monitor=monitor, validation=validation if val_samples else None,
-                              control_group=control_group)
+                              control_group=control_group, batch_size=batch_size,
+                              loader_options={"backend": "process" if args.h5_data else "thread",
+                                              "prefetch": max(2 * args.workers, batch_size)}
+                              if args.workers and (args.h5_data or batch_size > 1) else None)
         else:
             if val_samples and not args.resume:
                 validate(model, val_samples, cfg, device, work, 0, "validation", monitor=monitor)

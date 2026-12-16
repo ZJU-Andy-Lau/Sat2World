@@ -1,6 +1,7 @@
 """Coordinate, camera and adapter regression checks for the ENU pipeline."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -130,6 +131,55 @@ class ENUGeometryTest(unittest.TestCase):
         valid[..., 1:] = False
         with self.assertRaisesRegex(ValueError, "two increasing valid"):
             ray_height_coordinates(rays, valid, nominal)
+
+    def test_stage_three_batches_equal_view_counts_and_preserves_scene_gradients(self):
+        from engine.enu_ddp import ObjectiveForward
+        from model.enu_stage3_reconstruction import ENUStage3Reconstructor
+        from scripts.phase1_match import run_objective
+
+        class Model(torch.nn.Module):
+            encode_surfaces = ENUStage3Reconstructor.encode_surfaces
+
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.tensor(1.25))
+                self.calls = []
+
+            def encode(self, inputs, *, return_local=False):
+                images = inputs["images"]
+                self.calls.append(tuple(images.shape[:2]))
+                tokens = self.weight * images
+                return (tokens,) * 4
+
+            def decode_surface(self, _, fine, *, ray_inputs, return_features=False):
+                up = (fine + ray_inputs["up_origin"][:, None, None]).flatten(0, 1)
+                return up, fine.flatten(0, 1)
+
+        def objective(model, inputs, labels, geometry, cfg, *, encoded, decoded, **kwargs):
+            if decoded is None:
+                encoded = model.encode(inputs)
+                decoded = model.decode_surface(encoded[2], encoded[1], ray_inputs=inputs)
+            self.assertEqual(encoded[0].shape[:2], inputs["images"].shape[:2])
+            loss = (decoded[0] - geometry["target"]).square().mean()
+            return loss, {}, {}, None, [], {}
+
+        scenes = [({"images": torch.full((1, views, 1), 1. + i), "up_origin": torch.tensor([.5 + i])},
+                   [], {"geometry": {"target": i}}, None, False, True)
+                  for i, views in enumerate((3, 4, 3))]
+        cfg = {"training_stage": "geometry", "geometry": {"reconstruct_enu": True}}
+        model = Model()
+        forward = ObjectiveForward(model, run_objective, cfg)
+        with patch("loss.enu_stage3_objective.stage3_objective", side_effect=objective):
+            batched = forward(scenes=scenes)
+            self.assertEqual(model.calls, [(2, 3), (1, 4)])
+            self.assertEqual([entry[-1] for entry in forward.batch_reports], [2, 1, 2])
+            batched.mean().backward()
+            grad = model.weight.grad.clone()
+            model.zero_grad()
+            separate = torch.stack([forward(*scene[:5]) for scene in scenes])
+            separate.mean().backward()
+        torch.testing.assert_close(batched, separate)
+        torch.testing.assert_close(grad, model.weight.grad)
 
     def test_enu_similarity_preserves_projections_and_corrects_inverse_jacobians(self):
         from geometry.enu_similarity import ENUSimilarity, SimilarityCropCamera

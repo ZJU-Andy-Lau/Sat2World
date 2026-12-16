@@ -530,7 +530,7 @@ def train_distributed(model, sampler, optimizer, scheduler, cfg, device, progres
                         _, _, sample, _, preview, active = scene
                         cursor, sample_wait, first_preview, cross_preview, _ = row
                         report, _, encoder_size = result
-                        if stage4 is not None:
+                        if stage4 is not None or batch_size > 1:
                             sample["metadata"]["encoder_batch_size"] = encoder_size
                         if active:
                             finite = bool(torch.isfinite(loss.detach()))

@@ -433,9 +433,18 @@ def _merge_training_scenes(train_root, extra_root, *, index_scenes=None):
 
 
 def prepare_epoch_enu_samples(train_path, val_path, config, seed, *,
-                              source_fingerprint="sha256", index_scenes=scan_dataset_root):
+                              source_fingerprint="sha256", index_scenes=scan_dataset_root, archive=None):
     merge = config.get("merge_val_into_train", False)
-    if merge:
+    if archive is not None:
+        if not config.get("all_scenes") or merge or val_path:
+            raise ValueError("H5 training requires all-scenes sampling without a separate validation root")
+        if train_path:
+            requested = Path(train_path).expanduser().resolve()
+            if requested != archive.root and requested not in archive.root.parents:
+                raise ValueError(f"--data-root {requested} does not match the H5 source {archive.root}")
+        train_root, train_scenes = archive.root, archive.remap_scenes(archive.scenes)
+        val_root, val_scenes, independent = None, [], None
+    elif merge:
         if not val_path:
             raise ValueError("merging validation into training requires a second dataset root")
         train_root, extra_root = discover_root(train_path), discover_root(val_path)
@@ -478,8 +487,6 @@ def prepare_epoch_enu_samples(train_path, val_path, config, seed, *,
             rng = np.random.default_rng(np.random.SeedSequence([val_seed, slot]))
             zero = _variant(base, [0.]*len(base["geometry"]["cameras"]), rng, config)
             val.extend((zero, noisy))
-    sources = {name for scene in (*train_scenes, *val_scenes) for view in scene.views
-               for name in (view.image_path, view.height_path, view.rpc_path)}
     manifest = {
         "train_root": str(train_root), "val_root": str(val_root) if val_root is not None else None, "seed": seed,
         "independent_reference_footprints": independent, "train_crops_per_epoch": len(train),
@@ -489,15 +496,23 @@ def prepare_epoch_enu_samples(train_path, val_path, config, seed, *,
         "rpc_pixel_space": "crop", "affine_supervision": "absolute_clean_reference",
         "val": [sample["metadata"] for sample in val],
     }
-    if source_fingerprint == "sha256":
-        manifest["source_sha256"] = {name: _file_digest(Path(name)) for name in sorted(sources)}
-    elif source_fingerprint == "stat":
-        manifest["source_stat"] = {
-            name: [file_stat.st_size, file_stat.st_mtime_ns]
-            for name, file_stat in ((name, Path(name).stat()) for name in sorted(sources))
-        }
-    else:
+    if source_fingerprint not in ("stat", "sha256"):
         raise ValueError(f"unknown source fingerprint {source_fingerprint}")
+    if archive is not None:
+        original = {scene.scene_id: scene for scene in archive.scenes}
+        manifest[f"source_{source_fingerprint}"] = archive.source_entries(
+            source_fingerprint, [original[sid] for sid in train_ids],
+        )
+    else:
+        sources = {name for scene in (*train_scenes, *val_scenes) for view in scene.views
+                   for name in (view.image_path, view.height_path, view.rpc_path)}
+        if source_fingerprint == "sha256":
+            manifest["source_sha256"] = {name: _file_digest(Path(name)) for name in sorted(sources)}
+        else:
+            manifest["source_stat"] = {
+                name: [file_stat.st_size, file_stat.st_mtime_ns]
+                for name, file_stat in ((name, Path(name).stat()) for name in sorted(sources))
+            }
     if config.get("all_scenes"):
         manifest["validation_enabled"] = False
     if train.excluded_scenes:

@@ -2,7 +2,7 @@
 
 ## 训练方式
 
-在一台机器上用现有 PyTorch 环境启动 scripts.phase1_match。使用 PyTorch 自带的 torchrun 或 python -m torch.distributed.run 启动时，每张 GPU 对应一个进程，进程按 LOCAL_RANK 选卡，GPU 张量使用 PyTorch CUDA 构建提供的 NCCL。PyTorch 含 Gloo 时，数据清单、指标和随机状态等 CPU 对象通过本机 Gloo 组传输。CPU 预取与文件锁使用 Python 标准库，沿用工程已有的 Ω、地理数据和 TensorBoard 环境。一个进程的一次前向完整处理一个 3–5 视裁块组合。组合内的注意力、匹配、仿射与 ENU 三维监督都在本卡完成。阶段一、二、三共享同一分布式训练入口，各阶段保留原有模型与损失。 [PyTorch DDP](https://docs.pytorch.org/docs/2.3/generated/torch.nn.parallel.DistributedDataParallel.html)
+在一台机器上用现有 PyTorch 环境启动 scripts.phase1_match。使用 PyTorch 自带的 torchrun 或 python -m torch.distributed.run 启动时，每张 GPU 对应一个进程，进程按 LOCAL_RANK 选卡，GPU 张量使用 PyTorch CUDA 构建提供的 NCCL。PyTorch 含 Gloo 时，数据清单、指标和随机状态等 CPU 对象通过本机 Gloo 组传输。CPU 预取与文件锁使用 Python 标准库，沿用工程已有的 Ω、地理数据和 TensorBoard 环境。每个样本是一个裁块组合，默认包含 3–5 视。组合内的注意力、匹配、仿射与 ENU 三维监督都在本卡完成。阶段一、二、三共享同一分布式训练入口，阶段三可以一次编码多个场景。 [PyTorch DDP](https://docs.pytorch.org/docs/2.3/generated/torch.nn.parallel.DistributedDataParallel.html)
 
 | GPU | --precision auto 的运行精度 | 恢复状态 |
 | --- | --- | --- |
@@ -20,8 +20,8 @@
 
 ## 实现
 
-1. **场景分片。** [在线 ENU 采样器](../dataset/enu_epoch_dataset.py) 为全局样本生成裁块、首视图、扰动、局部 ENU 和重拟合 RPC。每轮按相同种子打乱全局 slot。进程按全局游标和 rank 取自己的样本，--workers 控制每个 rank 的有限 CPU 预取线程数。预取只准备样本，训练游标在更新边界推进。恢复时可从同一游标重新生成对应输入。
-2. **梯度同步。** [分布式训练循环](../engine/enu_ddp.py) 将原有 objective 包装在 DDP 的 forward 内，注意力和几何解码都经过这一入口。一次有效更新最多是「GPU 数 × --accumulate-steps」个场景。每卡每微步一个场景，前几个微步用 no_sync，最后一次反向同步。轮尾不足一组卡时，空 rank 用零权重占位参与同步。若这个更新有 N 个真实场景，真实样本的本地损失乘以 world_size/N，再由 DDP 求平均，梯度等于对这 N 个场景取平均。一个 rank 遇到非有限损失或梯度时，各 rank 一起决定跳过该更新，调度器只在实际更新时前进。
+1. **场景分片。** [在线 ENU 采样器](../dataset/enu_epoch_dataset.py) 为全局样本生成裁块、首视图、扰动、局部 ENU 和重拟合 RPC。每轮按相同种子打乱全局 slot。进程按全局游标和 rank 取自己的样本，--workers 控制每个 rank 的 CPU 预取并发。预取只准备样本，训练游标在更新边界推进。恢复时可从同一游标重新生成对应输入。
+2. **梯度同步。** [分布式训练循环](../engine/enu_ddp.py) 将原有 objective 包装在 DDP 的 forward 内，注意力和几何解码都经过这一入口。一次有效更新最多处理 `GPU 数 × 每卡 batch size × 累积步数` 个场景。前几个微步用 no_sync，最后一次反向同步。轮尾不足一组卡时，空 rank 用零权重占位参与同步。若这个更新有 N 个真实场景，真实样本的本地损失乘以 world_size/N，再由 DDP 求平均，梯度等于对这 N 个场景取平均。一个 rank 遇到非有限损失或梯度时，各 rank 一起决定跳过该更新，调度器只在实际更新时前进。
 3. **日志。** rank 0 在 events.jsonl 中写所有真实场景和全局更新，终端沿用单卡的紧凑格式。每次全局更新打印一行，B 显示这次覆盖的轮内裁块编号或区间，V 显示各裁块视图数的最小值和最大值，U 是成功更新次数。I 是单位仿射的格网误差，R 是跨视重投影误差。TensorBoard 记录损失、误差、有效支持、学习率与跨 rank 峰值显存，且每轮首微步输出 rank 0 场景的匹配、仿射和适用的 ENU 可视化。
 4. **checkpoint。** [训练入口](../scripts/phase1_match.py) 在启动时、配置的更新间隔、轮末和可处理的退出信号处提交 last.pt。写入同一目录的临时文件并同步，再原子替换。checkpoint 包含全部可训练参数、固定 Ω 权重指纹、AdamW、调度器、FP16 GradScaler、全局游标、当前轮的指标累加器和每个 rank 的 Python/NumPy/Torch/CUDA 随机状态。本机目录锁避免两个作业同时写入同一工作目录。
 5. **一键恢复。** 启动时使用 --auto-resume。目录中已有 last.pt 时，从它恢复完整状态，覆盖首次运行的初始化选项。JSONL 按上次提交时保存的字节位置回滚，TensorBoard 隐藏同游标之后的未提交事件并继续写入。中途被杀时，未提交的更新按原样本和扰动重做。GPU 数、精度、训练配置、数据指纹与 Ω 权重必须匹配。更换 GPU 数或训练目标时，用独立目录与 --init-from 继承权重开启新运行。 [torchrun 的故障恢复与重启参数](https://docs.pytorch.org/docs/2.3/elastic/run.html)
@@ -112,6 +112,21 @@ python -m torch.distributed.run \
 ~~~
 
 四卡、每卡累积 1 个场景时，完整更新包含 4 个场景，与原有单卡累积 4 相同。八卡的完整更新至少 8 个场景，应按实际全局 batch 设置累计步数和学习率。首次可加 --preflight-only 检查数据索引和场景数量，并用正式命令附加 --max-updates 2 验证设备、损失和 checkpoint。通过后去掉 --max-updates 重跑，--auto-resume 将继续正式训练。--max-updates 只限制本次运行的停止点，学习率计划仍由完整 epoch 预算决定。
+
+### 阶段三的 H5 数据和批量前向
+
+阶段四已用 `python -m scripts.pack_stage4_h5` 打包的数据可以直接用于阶段三。运行环境需安装 `h5py`。H5 路径要求 `--all-scenes`，原始 TIFF 根目录可以省略。启动从 H5 中读取场景索引和源文件指纹，训练用现有的切窗接口按需读取 RGB、DSM 及原始 RPC。带 `--workers` 时，每个预取进程独立以只读模式打开 H5。在线裁切、局部 ENU RPC 拟合、仿射增强和原有监督继续按每个样本执行。H5 的 `sha256` 指纹需要打包时提供 `--sha256`，默认 `stat` 使用包内记录的源文件大小和修改时间。
+
+~~~bash
+CUDA_VISIBLE_DEVICES=0 python -m scripts.phase1_match \
+  --config default_configs/enu_stage3_normal_finetune_4090.yaml \
+  --h5-data ./data/JAX_train.h5 --all-scenes --crops-per-scene 1 \
+  --init-from "$INIT_CHECKPOINT" --auto-resume \
+  --batch-size 2 --accumulate-steps 2 --workers 2 --epochs 1000 \
+  --work-dir ./work_dirs/stage3_h5_batch2
+~~~
+
+`--batch-size 2` 使每卡每微步最多处理两个场景。同视图数的场景共享 Ω 编码与稠密神经解码，RPC 反投影及损失逐场景计算。`events.jsonl` 的 `batch.encoder_batch_size` 记录该场景实际参加的编码组大小。完整更新在上例中包含 4 个场景，轮尾以实际场景数归一化梯度。显式设置 `--batch-size` 时，`--accumulate-steps` 默认 1。省略 `--batch-size` 时，每卡每微步处理一个场景并沿用配置里的累积步数。TIFF 路径也可设置 `--batch-size`，用 `--data-root` 指向原始数据目录。多卡用同一入口通过 `torchrun` 启动，完整更新包含上述每卡场景数乘以 GPU 数。精确续训保留相同的 batch size、累积步数及其他训练配置。已有 checkpoint 要改用新的 batch size 时，用新工作目录和 `--init-from` 初始化。
 
 ### 训练阶段切换
 

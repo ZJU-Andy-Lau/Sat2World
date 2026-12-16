@@ -107,6 +107,7 @@ class Stage4Test(unittest.TestCase):
         if any(importlib.util.find_spec(name) is None for name in ("h5py", "rasterio")):
             self.skipTest("requires the optional H5 and TIFF readers")
         import rasterio
+        from dataset.enu_epoch_dataset import prepare_epoch_enu_samples
         from dataset.h5_data import H5Data
         from dataset.io import read_height_tif, read_image_tif, read_rpc_file
         from scripts.pack_stage4_h5 import pack
@@ -146,8 +147,17 @@ class Stage4Test(unittest.TestCase):
                 pack(root, streamed, tile=7, workers=3, include_sha256=True)
             archives.append(H5Data(streamed))
             self.assertTrue(all(archive.fingerprints == archives[0].fingerprints for archive in archives))
+            config = {"all_scenes": True, "views": 1, "train_crops": 1, "crops_per_scene": 2,
+                      "min_footprint_iou": .8}
+            with patch("dataset.enu_epoch_dataset.SIZE", 20):
+                _, _, tiff_manifest = prepare_epoch_enu_samples(root, None, config, 13, source_fingerprint="stat")
             root.rename(Path(folder) / "offline")
             for archive in archives:
+                with patch("dataset.enu_epoch_dataset.SIZE", 20):
+                    train, val, manifest = prepare_epoch_enu_samples(None, None, config, 13,
+                                                                     source_fingerprint="stat", archive=archive)
+                self.assertEqual((len(train), val, manifest), (2, [], tiff_manifest))
+                self.assertTrue(train.scenes[0][0].views[0].rpc_path.startswith("h5://"))
                 self.assertEqual(archive.scenes[0].views[0].full_hw, (22, 24))
                 view = archive.remap_scenes(archive.scenes)[0].views[0]
                 torch.testing.assert_close(read_image_tif(view.image_path, window=window, return_valid_mask=True),

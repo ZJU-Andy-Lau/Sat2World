@@ -194,13 +194,8 @@ class ENUGaussianModel(nn.Module):
     def encode_surfaces(self, inputs):
         """Batch the shared image encoder and dense neural decoder before RPC projection."""
         with torch.set_grad_enabled(torch.is_grad_enabled() and self.mode != "frozen"):
-            encoded = self.geometry.encode(inputs, return_local=self.local_decoder is not None)
-            decoded = self.geometry.decode_surface(encoded[2], encoded[1], ray_inputs=inputs,
-                                                   return_features=self.needs_surface_features)
-        batch, views = inputs["images"].shape[:2]
-        decoded = tuple(value.unflatten(0, (batch, views)) for value in decoded)
-        return [(tuple(value[i:i + 1] for value in encoded), tuple(value[i] for value in decoded))
-                for i in range(batch)]
+            return self.geometry.encode_surfaces(inputs, return_local=self.local_decoder is not None,
+                                                 return_features=self.needs_surface_features)
 
     def prepare_surface(self, inputs, cameras, *, prepared=None):
         with torch.set_grad_enabled(torch.is_grad_enabled() and self.mode != "frozen"):

@@ -159,7 +159,7 @@ def _rpc_preview(segments, common):
 
 
 def stage3_objective(model, inputs, labels, geometry, cfg, *, generator=None, export=False, encoded=None, update=0,
-                     affine_prediction=None, surface=None):
+                     affine_prediction=None, surface=None, decoded=None):
     if encoded is None:
         encoded = model.encode(inputs)
     affine = (model.predict_affines(encoded[3][0], return_raw_reference=True)
@@ -173,6 +173,8 @@ def stage3_objective(model, inputs, labels, geometry, cfg, *, generator=None, ex
     supervision = options.get("surface_supervision")
     if surface is None:
         reconstruction_options = {"return_rpc_surface": True} if supervision is not None else {}
+        if decoded is not None:
+            reconstruction_options["decoded"] = decoded
         surface = model.reconstruct(inputs, geometry["cameras"], encoded=encoded, affine_prediction=affine,
                                     **reconstruction_options)
     device = surface["up"].device
