@@ -108,10 +108,10 @@ def encode(model, kind, groups, views, data, device, precision, batch_size, cach
                         saved["rgb"] = raw["images"]
                         if model.multiview_decoder is not None:
                             saved["multiview_tokens"] = encoded[2][0].cpu()
-                        else:
+                        if model.needs_surface_features:
                             saved["features"] = decoded[2].cpu()
-                            if model.local_decoder is not None:
-                                saved["local_rgb_features"] = encoded[4][0].cpu()
+                        if model.local_decoder is not None:
+                            saved["local_rgb_features"] = encoded[4][0].cpu()
                     torch.save(saved, file.with_suffix(".tmp"))
                     file.with_suffix(".tmp").replace(file)
         if batches:

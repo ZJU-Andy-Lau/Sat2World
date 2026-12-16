@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from geometry.phase1_geometry import GRID
+from geometry.phase1_geometry import GRID, SIZE
 from model.enu_stage3_reconstruction import ENUStage3Reconstructor
 
 
@@ -83,6 +83,28 @@ class MultiviewGaussianDecoder(nn.Module):
         return self.attributes(torch.cat((rgb, features), dim=-1))
 
 
+class NativeGaussianSurface(nn.Module):
+    """Predict per-pixel ENU corrections from the inherited surface features and native RGB."""
+
+    def __init__(self):
+        super().__init__()
+        self.context = nn.Sequential(
+            nn.Conv2d(48, 16 * 8, 3, padding=1),
+            nn.PixelShuffle(4),
+            nn.GELU(),
+        )
+        self.pixel_head = nn.Sequential(
+            nn.Conv2d(11, 16, 3, padding=1), nn.GELU(), nn.Conv2d(16, 3, 1),
+        )
+        # A new head is exactly equivalent to the inherited geometry until trained.
+        nn.init.zeros_(self.pixel_head[-1].weight)
+        nn.init.zeros_(self.pixel_head[-1].bias)
+
+    def forward(self, images, features):
+        context = self.context(features.detach())
+        return self.pixel_head(torch.cat((context, images.to(context)), dim=1)).float()
+
+
 class ENUGaussianModel(nn.Module):
     def __init__(self, weights, config):
         super().__init__()
@@ -104,6 +126,7 @@ class ENUGaussianModel(nn.Module):
             nn.init.zeros_(self.appearance[-1].weight)
             nn.init.zeros_(self.appearance[-1].bias)
         self.local_decoder = LocalGaussianDecoder() if appearance == "fine_rgb" else None
+        self.native_surface = NativeGaussianSurface() if config["stage4"].get("native_surface") else None
 
     def initialize(self, state):
         if state["phase"] == "enu_stage4_gaussians_v1":
@@ -122,6 +145,10 @@ class ENUGaussianModel(nn.Module):
                     if self.local_decoder is None:
                         raise ValueError("the checkpoint needs the fine_rgb Gaussian decoder")
                     self.local_decoder.load_state_dict(weights["local_decoder"])
+            if "native_surface" in weights:
+                if self.native_surface is None:
+                    raise ValueError("the checkpoint needs the native Gaussian surface head")
+                self.native_surface.load_state_dict(weights["native_surface"])
         else:
             self.load_inherited_geometry(state["model"])
         if self.mode != "shared":
@@ -140,7 +167,7 @@ class ENUGaussianModel(nn.Module):
             weights[name].copy_(state[name])
 
     def gaussian_parameters(self):
-        for module in (self.gaussian, self.appearance, self.local_decoder, self.multiview_decoder):
+        for module in (self.gaussian, self.appearance, self.local_decoder, self.multiview_decoder, self.native_surface):
             if module is not None:
                 yield from module.parameters()
 
@@ -154,18 +181,22 @@ class ENUGaussianModel(nn.Module):
         # Stage-four checkpoints carry every inherited delta, including frozen deltas.
         weights = dict(self.geometry.named_parameters())
         state = {"geometry": {name: weights[name].detach() for name in self.geometry_keys}}
-        for name in ("gaussian", "appearance", "local_decoder", "multiview_decoder"):
+        for name in ("gaussian", "appearance", "local_decoder", "multiview_decoder", "native_surface"):
             module = getattr(self, name)
             if module is not None:
                 state[name] = module.state_dict()
         return state
+
+    @property
+    def needs_surface_features(self):
+        return self.multiview_decoder is None or self.native_surface is not None
 
     def encode_surfaces(self, inputs):
         """Batch the shared image encoder and dense neural decoder before RPC projection."""
         with torch.set_grad_enabled(torch.is_grad_enabled() and self.mode != "frozen"):
             encoded = self.geometry.encode(inputs, return_local=self.local_decoder is not None)
             decoded = self.geometry.decode_surface(encoded[2], encoded[1], ray_inputs=inputs,
-                                                   return_features=self.multiview_decoder is None)
+                                                   return_features=self.needs_surface_features)
         batch, views = inputs["images"].shape[:2]
         decoded = tuple(value.unflatten(0, (batch, views)) for value in decoded)
         return [(tuple(value[i:i + 1] for value in encoded), tuple(value[i] for value in decoded))
@@ -183,7 +214,7 @@ class ENUGaussianModel(nn.Module):
             affine = self.geometry.predict_affines(encoded[3][0], return_raw_reference=True)
             multiview = self.multiview_decoder is not None
             surface = self.geometry.reconstruct(inputs, cameras, encoded=encoded, affine_prediction=affine,
-                                                return_rpc_surface=True, return_features=not multiview,
+                                                return_rpc_surface=True, return_features=self.needs_surface_features,
                                                 decoded=decoded)
             if multiview:
                 surface["multiview_tokens"] = encoded[2][0]
@@ -191,17 +222,37 @@ class ENUGaussianModel(nn.Module):
                 surface["local_rgb_features"] = local
         return encoded, affine, surface
 
-    def gaussian_surface(self, inputs, surface, options):
+    def gaussian_coordinates(self, inputs, up, xy_offset, options, *, side, features=None, learned=True):
+        """Decode the Up and XY fields used for the subsequent RPC inverse."""
+        fields = torch.cat((up[:, None], xy_offset.movedim(-1, 1)), dim=1)
+        if fields.shape[-2:] != (side, side):
+            fields = F.interpolate(fields, (side, side), mode="bilinear", align_corners=False)
+        native = options.get("native_surface")
+        if native and side != SIZE:
+            raise ValueError("the native Gaussian surface requires a 512 prediction grid")
+        if native and learned:
+            rgb = inputs["images"][0]
+            rgb = rgb * inputs["image_masks"][0, :, None].to(rgb)
+            residual = self.native_surface(rgb, features).tanh()
+            limit = residual.new_tensor([native["max_up_m"], native["max_xy_m"], native["max_xy_m"]])
+            fields = fields + residual * limit[None, :, None, None]
+        return fields[:, 0], fields[:, 1:].movedim(1, -1)
+
+    def gaussian_surface(self, inputs, surface, options, *, learned=True):
         side = options.get("prediction_side", surface["up"].shape[-1])
-        if side == surface["up"].shape[-1]:
+        if side == surface["up"].shape[-1] and not options.get("native_surface"):
             return surface
-        fields = torch.cat((surface["up"][:, None], surface["xy_offset"].movedim(-1, 1)), dim=1)
-        fields = F.interpolate(fields, (side, side), mode="bilinear", align_corners=False)
-        sampled = self.geometry.project_dense_surface(
-            inputs, surface["cameras"], fields[:, 0], fields[:, 1:].movedim(1, -1),
-            surface["correction"], return_rpc_surface=options["center"] == "rpc",
+        up, offset = self.gaussian_coordinates(
+            inputs, surface["up"], surface["xy_offset"], options, side=side,
+            features=surface.get("features"), learned=learned,
         )
-        sampled["multiview_tokens"] = surface["multiview_tokens"]
+        sampled = self.geometry.project_dense_surface(
+            inputs, surface["cameras"], up, offset, surface["correction"],
+            return_rpc_surface=options["center"] == "rpc",
+        )
+        for name in ("multiview_tokens", "features", "local_rgb_features"):
+            if name in surface:
+                sampled[name] = surface[name]
         return sampled
 
     def predict_field(self, inputs, surface, source_indices, options, *, similarity=None, learned=True,

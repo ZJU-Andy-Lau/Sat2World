@@ -522,6 +522,52 @@ class Stage4Test(unittest.TestCase):
         height_grad, offset_grad = torch.autograd.grad(fine["points"][0][valid].sum(), (up, offset))
         self.assertTrue(bool(height_grad.abs().sum() > 0 and offset_grad.abs().sum() > 0))
 
+    def test_native_gaussian_surface_uses_pixel_rgb_and_keeps_rpc_consistent(self):
+        from model.enu_stage4_gaussians import NativeGaussianSurface
+
+        model = ENUGaussianModel.__new__(ENUGaussianModel)
+        torch.nn.Module.__init__(model)
+        model.geometry = SimpleNamespace(project_dense_surface=ENUStage3Reconstructor.project_dense_surface)
+        model.native_surface = NativeGaussianSurface()
+        mask = torch.ones((1, 1, SIZE, SIZE), dtype=torch.bool)
+        mask[0, 0, 0, 0] = False
+        rgb = torch.zeros(1, 1, 3, SIZE, SIZE)
+        rgb[0, 0, 0, 256, 256] = 1.
+        inputs = {"images": rgb, "image_masks": mask}
+        camera = CropCamera(linear_rpc(.3, -.2), torch.eye(3, dtype=torch.float64))
+        correction = torch.eye(3, dtype=torch.float64).unsqueeze(0)
+        correction[0, 0, 2] = 3.
+        up = torch.zeros(1, 128, 128)
+        features = torch.zeros(1, 48, 128, 128, requires_grad=True)
+        coarse = {"up": up, "xy_offset": torch.zeros(1, 128, 128, 2), "cameras": [camera],
+                  "correction": correction, "features": features}
+        options = {"center": "final", "prediction_side": SIZE,
+                   "native_surface": {"max_up_m": 2., "max_xy_m": .35}}
+
+        def coordinates(learned=True):
+            return model.gaussian_coordinates(inputs, up, coarse["xy_offset"], options, side=SIZE,
+                                              features=features, learned=learned)
+
+        initial_up, _ = coordinates()
+        torch.testing.assert_close(initial_up, coordinates(learned=False)[0], rtol=0, atol=0)
+        with torch.no_grad():
+            first, _, last = model.native_surface.pixel_head
+            first.weight.zero_()
+            first.bias.zero_()
+            first.weight[0, 8, 1, 1] = 1.
+            last.weight[0, 0, 0, 0] = 1.
+        fine = model.gaussian_surface(inputs, coarse, options)
+        self.assertEqual(fine["points"].shape, (1, SIZE, SIZE, 3))
+        self.assertFalse(bool(fine["valid"][0, 0, 0]))
+        self.assertGreater(float(fine["up"][0, 256, 256].detach()), 0.)
+        self.assertEqual(int(torch.count_nonzero(fine["up"])), 1)
+        rc, valid = camera.project(fine["points"][0, 256, 256].detach()[None], correction[0])
+        self.assertTrue(bool(valid.all()))
+        torch.testing.assert_close(rc, torch.tensor([[256., 256.]], dtype=torch.float64), atol=5e-5, rtol=0.)
+        fine["points"][0, 256, 256].sum().backward()
+        self.assertIsNone(features.grad)
+        self.assertGreater(float(model.native_surface.pixel_head[-1].weight.grad.abs().sum()), 0.)
+
     def test_uncapped_field_keeps_valid_pixels_and_compensates_density(self):
         model = ENUGaussianModel.__new__(ENUGaussianModel)
         torch.nn.Module.__init__(model)

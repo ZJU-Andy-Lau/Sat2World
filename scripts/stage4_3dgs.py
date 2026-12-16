@@ -164,6 +164,16 @@ def load_config(path):
     for key in ("prediction_side", "inference_side"):
         if key in stage4 and (appearance != "multiview" or stage4[key] not in (128, 256, 512)):
             raise ValueError(f"{key} requires the multiview decoder and a side of 128, 256 or 512")
+    native = stage4.get("native_surface")
+    if native is not None and (
+        not isinstance(native, dict) or set(native) != {"max_up_m", "max_xy_m"}
+        or any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+               for value in native.values())
+        or appearance != "multiview" or stage4["center"] != "final"
+        or stage4.get("prediction_side") != 512 or stage4.get("inference_side") != 512
+        or base["geometry"]["dense_grid"] != 128
+    ):
+        raise ValueError("native_surface requires the multiview head, final centers and a 128-to-512 surface")
     reference_budget = stage4.get("opacity_reference_budget")
     reference_side = stage4.get("opacity_reference_side")
     if ((reference_budget is None) != (reference_side is None)

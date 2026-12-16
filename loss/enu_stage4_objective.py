@@ -205,7 +205,7 @@ def stage4_objective(model, inputs, labels, sample, cfg, *, update, preview=Fals
         similarity = sample["geometry"].get("enu_similarity")
         appearance_stats = {}
         with profile_phase(profile, "gaussian_surface", device):
-            gaussian_surface = model.gaussian_surface(inputs, surface, options)
+            gaussian_surface = model.gaussian_surface(inputs, surface, options, learned=not baseline)
         with profile_phase(profile, "fused_render", device):
             field, scale_ref = model.predict_field(inputs, gaussian_surface, sources, options, similarity=similarity,
                                                   learned=not baseline, appearance_stats=appearance_stats)

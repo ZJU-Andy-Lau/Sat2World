@@ -42,17 +42,32 @@ def window_predictions(model, cfg, gaussian, saved, group, corrections, scene, d
                             for i, win in zip(group["ids"], group["windows"])]).to(device)
     inputs = {"image_masks": saved["masks"].to(device)[None]}
     up, offset = saved["up"].to(device), saved["offset"].to(device)
+    opts = dict(cfg["stage4"]) if gaussian else {}
+    features = {}
+    if gaussian:
+        inputs["images"] = saved["rgb"].to(device)[None]
+        for name in ("multiview_tokens", "features", "local_rgb_features"):
+            if name in saved:
+                features[name] = saved[name].to(device)
+
     def project(side):
-        fields = torch.cat((up[:, None], offset.movedim(-1, 1)), 1)
-        fields = F.interpolate(fields, (side, side), mode="bilinear", align_corners=False)
-        return geometry.project_dense_surface(inputs, saved["cameras"], fields[:, 0], fields[:, 1:].movedim(1, -1),
-                                              matrices, return_rpc_surface=True)
+        if gaussian:
+            with amp_context(device, precision):
+                height, xy = model.gaussian_coordinates(
+                    inputs, up, offset, opts, side=side, features=features.get("features"),
+                )
+        else:
+            fields = torch.cat((up[:, None], offset.movedim(-1, 1)), 1)
+            fields = F.interpolate(fields, (side, side), mode="bilinear", align_corners=False)
+            height, xy = fields[:, 0], fields[:, 1:].movedim(1, -1)
+        return geometry.project_dense_surface(
+            inputs, saved["cameras"], height, xy, matrices, return_rpc_surface=True,
+        )
     full = project(SIZE)
     rotation, shift = frame_transform(ENUFrame.at(group["origin"]), scene)
     rotation, shift = rotation.to(full["points"]), shift.to(full["points"])
     attrs = None
     if gaussian:
-        opts = dict(cfg["stage4"])
         # Use every valid native pixel for current multiview heads. Do density compensation
         # once, after deduplication. Older low-resolution heads keep their native lattice.
         side = SIZE if model.multiview_decoder is not None else up.shape[-1]
@@ -60,10 +75,7 @@ def window_predictions(model, cfg, gaussian, saved, group, corrections, scene, d
         if model.multiview_decoder is not None:
             opts["prediction_side"] = side
         surface = full if side == SIZE else project(side)
-        for name in ("multiview_tokens", "features", "local_rgb_features"):
-            if name in saved:
-                surface[name] = saved[name].to(device)
-        inputs["images"] = saved["rgb"].to(device)[None]
+        surface.update(features)
         valid = surface["valid" if opts["center"] == "final" else "rpc_valid"]
         with amp_context(device, precision):
             field, _ = model.predict_field(inputs, surface, range(len(valid)), opts)
