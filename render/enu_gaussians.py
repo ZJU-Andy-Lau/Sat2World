@@ -15,6 +15,9 @@ from render.rpc2pinhole_camera_fit import RPC2PinholeFitCfg, _fit_pnp, _project_
 from render.rpc_gaussian_renderer import cov3d_from_scale_rotation
 
 
+RPC_FILTER_VARIANCE = .3
+
+
 class UnusableRender(ValueError):
     pass
 
@@ -171,7 +174,7 @@ def _project_field(field, camera, side):
         valid = xy.isfinite().all(-1)
     jac = jac * scale
     cov = cov3d_from_scale_rotation(field["scales"], field["quats"])
-    cov = jac @ cov @ jac.transpose(-1, -2) + .3 * torch.eye(2, device=points.device)
+    cov = jac @ cov @ jac.transpose(-1, -2) + RPC_FILTER_VARIANCE * torch.eye(2, device=points.device)
     xx, xy_cov, yy = cov[:, 0, 0], cov[:, 0, 1], cov[:, 1, 1]
     determinant = (xx * yy - xy_cov.square()).clamp_min(1e-8)
     conics = torch.stack((yy, -xy_cov, xx), -1) / determinant[:, None]

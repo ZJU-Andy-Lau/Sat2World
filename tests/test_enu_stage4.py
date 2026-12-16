@@ -15,14 +15,17 @@ from dataset.io import SceneRecord, ViewRecord, _scene_index_path, _scenes_to_ma
 from engine.phase1_tensorboard import Stage4TensorBoard
 from engine.stage4_selection import select_render_checkpoint
 from geometry.enu_rpc import CropCamera
+from geometry.enu_similarity import ENUSimilarity, SimilarityCropCamera
 from geometry.phase1_geometry import GRID, SIZE
 from loss.enu_stage4_objective import photo_objective, single_source_objective
 from model.enu_stage4_gaussians import (ENUGaussianModel, LocalGaussianDecoder, MultiviewGaussianDecoder,
                                        gaussian_opacity, gaussian_rgb, scale_render_gradient)
+from model.enu_gaussian_footprint import footprint_opacity_factor, rotate_about_up, source_footprints
 from model.enu_stage3_reconstruction import ENUStage3Reconstructor
 from render.enu_gaussian_io import export_field, load_render_export
 from render.enu_gaussians import UnusableRender, fit_render_camera, given_pinhole, low_angle_camera, render_gaussians
-from scripts.stage4_3dgs import _stage4_data, clip_training_gradients, parse_args
+from render.rpc_gaussian_renderer import cov3d_from_scale_rotation
+from scripts.stage4_3dgs import _stage4_data, clip_training_gradients, load_config, parse_args
 from test_enu_pipeline import linear_rpc
 
 
@@ -592,6 +595,101 @@ class Stage4Test(unittest.TestCase):
         torch.testing.assert_close(field["means"], points[valid])
         torch.testing.assert_close(field["rgb"], rgb[valid])
         torch.testing.assert_close(field["alpha"], torch.full((6,), 1 - math.sqrt(.6)))
+
+    def test_footprint_inverse_metric_uses_crop_and_affine(self):
+        crop = torch.tensor([[.7, .2, 4.], [0., .8, 6.], [0., 0., 1.]], dtype=torch.float64)
+        affine = torch.tensor([[1., .1, 1.], [-.05, 1., 2.], [0., 0., 1.]], dtype=torch.float64)
+        camera = CropCamera(linear_rpc(0., 0.), crop)
+        pixel = (torch.arange(4, dtype=torch.float64) + .5) * (SIZE / 4) - .5
+        pixel = torch.cartesian_prod(pixel, pixel)
+        # The footprint Jacobian uses physical centers; neighbors are exactly one nominal cell apart.
+        linear = (affine @ crop)[:2, :2]
+        xy = (pixel - SIZE / 2) @ torch.linalg.inv(linear).T
+        grid = torch.cat((xy, torch.zeros_like(xy[:, :1])), -1).float().reshape(4, 4, 3)
+        # Use one interior camera point and a 512-sample full crop lattice for a unit-stride footprint.
+        ids = torch.tensor([5, 10])
+        scales, yaw, jacobian, density = source_footprints(
+            grid, torch.ones(4, 4, dtype=torch.bool), ids, camera, affine, 512, 1.2,
+            torch.tensor([.6, .6, .36]),
+        )
+        torch.testing.assert_close(jacobian[:, :, :2], linear.float().expand(2, 2, 2))
+        quats = rotate_about_up(torch.tensor([[1., 0., 0., 0.]]).expand(2, 4), yaw)
+        covariance = jacobian @ cov3d_from_scale_rotation(scales, quats) @ jacobian.transpose(-1, -2)
+        torch.testing.assert_close(covariance, (1.2**2 * torch.eye(2)).expand(2, 2, 2), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(density, torch.ones(2))
+        neighbor_mask = torch.ones(4, 4, dtype=torch.bool)
+        scaled, _, _, expanded_area = source_footprints(
+            grid * 1.125, neighbor_mask, ids, camera, affine, 512, 1.2, torch.tensor([.6, .6, .36]),
+        )
+        torch.testing.assert_close(expanded_area, torch.full((2,), 1.125**2))
+        torch.testing.assert_close(scaled, scales * 1.125)
+        neighbor_mask.zero_()
+        neighbor_mask.flatten()[ids] = True
+        fallback, _, _, fallback_area = source_footprints(
+            grid * 1.125, neighbor_mask, ids, camera, affine, 512, 1.2, torch.tensor([.6, .6, .36]),
+        )
+        torch.testing.assert_close(fallback_area, torch.ones(2))
+        torch.testing.assert_close(fallback, scales)
+
+    def test_adaptive_footprint_preserves_centers_rgb_and_enu_augmentation(self):
+        model = ENUGaussianModel.__new__(ENUGaussianModel)
+        torch.nn.Module.__init__(model)
+        model.gaussian = model.appearance = model.local_decoder = None
+        model.multiview_decoder = MultiviewGaussianDecoder()
+        camera = CropCamera(linear_rpc(.2, -.15), torch.eye(3, dtype=torch.float64))
+        affine = torch.eye(3, dtype=torch.float64)[None]
+        affine[0, 0, 0] = 1.3
+        side = 8
+        rc = torch.cartesian_prod(torch.arange(side, dtype=torch.float64), torch.arange(side, dtype=torch.float64))
+        rc = 255.5 + (rc - 3.5) * (SIZE / side)
+        xyz, ok, _ = camera.unproject_at_up(rc, rc.new_zeros(len(rc)), affine[0])
+        self.assertTrue(bool(ok.all()))
+        points = xyz.float().reshape(1, side, side, 3)
+        valid = torch.ones((1, side, side), dtype=torch.bool)
+        valid[0, 0, 0] = False
+        surface = dict(points=points, valid=valid, cameras=[camera], correction=affine,
+                       multiview_tokens=torch.zeros(1, GRID**2, 2048))
+        inputs = {"images": torch.full((1, 1, 3, side, side), .5)}
+        options = dict(center="final", max_gaussians=None, opacity_reference_budget=30,
+                       opacity_reference_side=128, scale_multiplier=.6, prediction_side=side)
+        legacy, _ = model.predict_field(inputs, surface, [0], options, learned=False)
+        options["footprint_sigma_px"] = 1.25
+        adaptive, ref = model.predict_field(inputs, surface, [0], options, learned=False)
+        for key in ("means", "rgb"):
+            torch.testing.assert_close(legacy[key], adaptive[key], atol=0, rtol=0)
+        self.assertFalse(torch.equal(legacy["alpha"], adaptive["alpha"]))
+        torch.testing.assert_close(ref, adaptive["scales"])
+        transform = ENUSimilarity(1.2, 25., torch.tensor([10., -9., 5.]))
+        rotated = {**surface, "cameras": [SimilarityCropCamera(camera, transform)],
+                   "points": transform.forward(points)}
+        corrected, _ = model.predict_field(inputs, rotated, [0], options, learned=False, similarity=transform)
+        for key in adaptive:
+            torch.testing.assert_close(adaptive[key], corrected[key], atol=3e-5, rtol=3e-5)
+        learned, _ = model.predict_field(inputs, surface, [0], options)
+        (learned["scales"].mean() + learned["alpha"].mean() + learned["rgb"].mean()).backward()
+        grad = model.multiview_decoder.attributes[-1].bias.grad
+        self.assertTrue(bool(grad.isfinite().all()))
+        self.assertGreater(float(grad[:3].abs().sum()), 0.)
+        self.assertGreater(float(grad[7].abs()), 0.)
+
+    def test_footprint_opacity_compensates_shrinking_and_sparse_cells(self):
+        scales = torch.tensor([[.6, .6, .36], [.4, .4, .24], [.4, .4, .24]], requires_grad=True)
+        quats = torch.tensor([[1., 0., 0., 0.]]).expand(3, 4)
+        jacobian = torch.tensor([[2., 0., .1], [0., 3., .2]]).expand(3, 2, 3)
+        factor = footprint_opacity_factor(scales, quats, jacobian, scales[0].detach(), torch.tensor([1., 1., 1.2]))
+        torch.testing.assert_close(factor[0], torch.tensor(1.))
+        self.assertGreater(float(factor[1]), 1.)
+        torch.testing.assert_close(factor[2], factor[1] * 1.2)
+        factor.sum().backward()
+        self.assertTrue(bool(scales.grad.isfinite().all()))
+        self.assertTrue(bool((scales.grad[:, :2] < 0).all()))
+
+    def test_footprint_config_is_opt_in_and_validated(self):
+        config = Path("default_configs/enu_stage4_3dgs_512_native_4090.yaml")
+        self.assertNotIn("footprint_sigma_px", load_config(config)["stage4"])
+        self.assertEqual(load_config(config, footprint_sigma_px=1.25)["stage4"]["footprint_sigma_px"], 1.25)
+        with self.assertRaisesRegex(ValueError, "footprint_sigma_px"):
+            load_config(config, footprint_sigma_px=float("nan"))
 
     def test_low_angle_camera_looks_down_at_45_degrees_and_frames_the_scene(self):
         points = torch.cartesian_prod(torch.linspace(-100., 100., 15),

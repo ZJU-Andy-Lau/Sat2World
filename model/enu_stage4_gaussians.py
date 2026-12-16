@@ -7,6 +7,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from geometry.phase1_geometry import GRID, SIZE
+from model.enu_gaussian_footprint import footprint_opacity_factor, rotate_about_up, source_footprints
 from model.enu_stage3_reconstruction import ENUStage3Reconstructor
 
 
@@ -270,7 +271,9 @@ class ENUGaussianModel(nn.Module):
             if local.shape[-2:] != (side, side):
                 local = F.interpolate(local, size=(side, side), mode="bilinear", align_corners=False)
             local = local.permute(0, 2, 3, 1)
-        selected, steps = [], []
+        sigma_px = options.get("footprint_sigma_px")
+        selected, steps, footprints = [], [], []
+        prior_scale = centers.new_tensor((1., 1., .6), dtype=torch.float32) * options.get("scale_multiplier", 1.)
         budget = options["max_gaussians"]
         per_view, extra = divmod(budget, len(source_indices)) if budget is not None else (None, 0)
         for position, view in enumerate(source_indices):
@@ -278,9 +281,16 @@ class ENUGaussianModel(nn.Module):
                 if per_view is None:
                     indices = validity[view].flatten().nonzero().flatten()
                 else:
-                    indices = _sample_grid(validity[view], per_view + (position < extra))
+                    quota = per_view + (position < extra)
+                    indices = _sample_grid(validity[view], quota)
                 if not len(indices):
                     continue
+                if sigma_px is not None:
+                    count = side if per_view is None else _lattice_count(side, quota)
+                    footprints.append(source_footprints(
+                        centers[view].detach().float(), validity[view], indices, surface["cameras"][view],
+                        surface["correction"][view], count, sigma_px, prior_scale,
+                    ))
                 if not multiview:
                     local_step = _neighbor_spacing(centers[view].detach(), validity[view])
                     sample_step = local_step * (side / math.sqrt(len(indices)))
@@ -301,7 +311,11 @@ class ENUGaussianModel(nn.Module):
         raw = points.new_zeros((len(points), 11))
         latent = None
         if multiview:
-            scale_ref = (points.new_tensor((1., 1., .6)) * options.get("scale_multiplier", 1.)).expand_as(points)
+            scale_ref = prior_scale.expand_as(points)
+            if footprints:
+                scale_ref, yaw_half, source_jacobian, cell_area_ratio = (
+                    torch.cat(parts)[keep] for parts in zip(*footprints, strict=True)
+                )
             if learned:
                 patches = scale_render_gradient(surface["multiview_tokens"], feature_gain)
                 if "prediction_side" in options:
@@ -338,21 +352,36 @@ class ENUGaussianModel(nn.Module):
                                     rgb_delta_g=float(mean[1]), rgb_delta_b=float(mean[2]),
                                     gaussian_opacity_mean=float(alpha.detach().mean()),
                                     opacity_deviation=(alpha - OPACITY_PRIOR).abs().mean())
+        if footprints:
+            quats = rotate_about_up(quats, yaw_half)
+            area_factor = footprint_opacity_factor(scales, quats, source_jacobian, prior_scale, cell_area_ratio)
+            if appearance_stats is not None:
+                appearance_stats.update(footprint_opacity_factor=float(area_factor.detach().mean()),
+                                        footprint_cell_area_ratio=float(cell_area_ratio.mean()))
         reference_budget = options.get("opacity_reference_budget")
         if reference_budget is not None:
             reference_count = min(reference_budget, len(source_indices) * options["opacity_reference_side"]**2)
             density_factor = min(1., reference_count / len(points))
-            # Preserve optical thickness when many more splats cover the same surface.
-            alpha = -torch.expm1(density_factor * torch.log1p(-alpha.clamp(max=1. - 1e-6)))
             if appearance_stats is not None:
-                appearance_stats.update(opacity_density_factor=density_factor,
-                                        raster_opacity_mean=float(alpha.detach().mean()))
+                appearance_stats["opacity_density_factor"] = density_factor
+        else:
+            density_factor = 1.
+        if footprints or reference_budget is not None:
+            # Apply global count and local projected area corrections in optical thickness.
+            factor = density_factor * area_factor if footprints else density_factor
+            alpha = -torch.expm1(factor * torch.log1p(-alpha.clamp(max=1. - 1e-6)))
+            if appearance_stats is not None:
+                appearance_stats["raster_opacity_mean"] = float(alpha.detach().mean())
         return {"means": points, "scales": scales, "quats": quats, "alpha": alpha, "rgb": color}, scale_ref
+
+
+def _lattice_count(side, quota):
+    return min(side, max(1, math.ceil(math.sqrt(quota))))
 
 
 def _sample_grid(valid, quota):
     side = valid.shape[0]
-    count = min(side, max(1, math.ceil(math.sqrt(quota))))
+    count = _lattice_count(side, quota)
     axis = ((torch.arange(count, device=valid.device) + .5) * side / count).long()
     row, col = torch.meshgrid(axis, axis, indexing="ij")
     index = (row * side + col)[valid[row, col]]

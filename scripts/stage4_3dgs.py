@@ -77,6 +77,8 @@ def parse_args():
     parser.add_argument("--source-views", type=int, choices=(3, 4, 5), help="Number of views supplying Gaussians")
     parser.add_argument("--render-side", type=int, choices=(128, 256, 512))
     parser.add_argument("--max-gaussians", type=int)
+    parser.add_argument("--footprint-sigma-px", type=float,
+                        help="Enable source RPC adaptive Gaussian footprints with this sigma at unit lattice stride")
     parser.add_argument("--crops-per-scene", type=int, default=2)
     parser.add_argument("--val-crops", type=int, default=6)
     parser.add_argument("--workers", type=int, default=2)
@@ -141,11 +143,13 @@ def parse_args():
     return args
 
 
-def load_config(path):
+def load_config(path, *, footprint_sigma_px=None):
     options = yaml.safe_load(path.read_text())
     base = yaml.safe_load((path.parent / options["base"]).read_text())
     validate_config(base)
     stage4 = options["stage4"]
+    if footprint_sigma_px is not None:
+        stage4["footprint_sigma_px"] = footprint_sigma_px
     budget = stage4["max_gaussians"]
     if (stage4["mode"] not in ("frozen", "joint", "shared")
             or stage4["protocol"] not in ("heldout", "same_group")
@@ -164,6 +168,10 @@ def load_config(path):
     for key in ("prediction_side", "inference_side"):
         if key in stage4 and (appearance != "multiview" or stage4[key] not in (128, 256, 512)):
             raise ValueError(f"{key} requires the multiview decoder and a side of 128, 256 or 512")
+    sigma_px = stage4.get("footprint_sigma_px")
+    if sigma_px is not None and (appearance != "multiview" or type(sigma_px) not in (int, float)
+                                 or not math.isfinite(sigma_px) or sigma_px <= 0):
+        raise ValueError("footprint_sigma_px requires multiview appearance and a finite positive sigma")
     native = stage4.get("native_surface")
     if native is not None and (
         not isinstance(native, dict) or set(native) != {"max_up_m", "max_xy_m"}
@@ -1210,7 +1218,7 @@ def _distributed_main(args, cfg, stack):
 def main():
     faulthandler.enable()
     args = parse_args()
-    cfg = load_config(args.config)
+    cfg = load_config(args.config, footprint_sigma_px=args.footprint_sigma_px)
     for key in ("mode", "protocol", "projection", "center", "render_side", "max_gaussians"):
         if getattr(args, key) is not None:
             cfg["stage4"][key] = getattr(args, key)
