@@ -1,9 +1,11 @@
 """Executable coordinate, supervision and matching contracts for stage one."""
 
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -197,6 +199,37 @@ class Phase1HeadTest(unittest.TestCase):
         candidates, mask = spatial_topk(torch.tensor([[9., 8., 6., 7., -1e4]]), points, 2)
         self.assertEqual(candidates.tolist(), [[0, 3]])
         self.assertTrue(bool(mask.all()))
+
+
+class Phase1ValidationTest(unittest.TestCase):
+    def test_geometry_aggregates_metrics_with_observations_in_any_crop(self):
+        from scripts import phase1_match
+
+        geometry = [
+            {"rpc_cross_medium_px": 2., "height_mae_m": 3., "unobserved": None},
+            {"rpc_cross_high_px": 5., "height_mae_m": 5., "unobserved": float("nan")},
+            {"rpc_cross_medium_px": 4., "height_mae_m": None},
+        ]
+        samples = [{"metadata": {"scene": index, "variant": "small", "max_pixel_shift": 3.}}
+                   for index in range(len(geometry))]
+        outputs = [(0., {}, {}, phase1_match.MatchStatistics(), [], row) for row in geometry]
+        config = {"pipeline": "enu", "training_stage": "geometry", "matching": {},
+                  "data": {"min_footprint_iou": 0.8}}
+        monitor = Mock()
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(phase1_match, "to_device", return_value=(None, None)),
+              patch.object(phase1_match, "run_objective", side_effect=outputs),
+              patch.object(phase1_match, "memory_report", return_value={})):
+            folder = Path(directory)
+            metrics = phase1_match.validate(Mock(), samples, config, torch.device("cpu"),
+                                            folder, 3, "validation", monitor=monitor,
+                                            cursor=24, precision="fp32")
+            report = json.loads((folder / "validation_000003.json").read_text())
+        expected = {"rpc_cross_medium_px": 3., "rpc_cross_high_px": 5., "height_mae_m": 4.}
+        self.assertEqual(metrics["geometry"], expected)
+        self.assertEqual(report["geometry"], expected)
+        self.assertIsNone(report["samples"][1]["geometry"]["unobserved"])
+        monitor.scalars.assert_any_call("validation/geometry", expected, 24)
 
 
 if __name__ == "__main__":

@@ -81,7 +81,7 @@ def plane_diagnostics(pred, truth, valid, truth_cells, side, max_rms_m):
     return count, float(absolute.square().mean(dim=-1).sqrt().mean()), float(ripple.square().mean(dim=-1).sqrt().mean())
 
 
-def surface_shape(pred, truth, pred_valid, truth_valid, options, *, export=False):
+def surface_shape(pred, truth, pred_valid, truth_valid, options, *, export=False, raised=None):
     """Return differentiable normal loss and detached diagnostics."""
     pred_valid = pred_valid & pred.isfinite().all(-1)
     truth_valid = truth_valid & truth.isfinite().all(-1)
@@ -92,6 +92,18 @@ def surface_shape(pred, truth, pred_valid, truth_valid, options, *, export=False
     losses, counts = [], []
     for stride in options["normal_scales"]:
         loss, count, pred_n, true_n, dot, mask = _normal_scale(pred, truth, valid, truth_cells, stride)
+        if raised is not None:
+            # Use only cells whose four corners belong to the raised region.
+            group = torch.stack(_corners(raised, stride), dim=-1).all(-1)[..., None]
+            raised_mask = mask & group
+            other_mask = mask & ~group
+            raised_count, other_count = raised_mask.sum(), other_mask.sum()
+            delta = 1. - dot
+            raised_loss = torch.where(raised_mask, delta, 0.).sum() / raised_count.clamp_min(1)
+            other_loss = torch.where(other_mask, delta, 0.).sum() / other_count.clamp_min(1)
+            balanced = (raised_loss + other_loss) / ((raised_count > 0).int() + (other_count > 0).int()).clamp_min(1)
+            fraction = options["structure"]["normal_balance"]
+            loss = (1. - fraction) * loss + fraction * balanced
         losses.append(loss)
         counts.append(count)
         if stride == 1:

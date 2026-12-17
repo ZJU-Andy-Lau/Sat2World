@@ -72,6 +72,21 @@ class ENUStage3Reconstructor(ENUCrossViewCalibrator):
             nn.init.normal_(head.weight, std=1e-4)
             nn.init.zeros_(head.bias)
 
+    def freeze_calibration(self):
+        """Optimize the surface decoder while retaining all inherited deltas for export."""
+        self._checkpoint_keys = frozenset(self.trainable_state())
+        for name, parameter in self.named_parameters():
+            if name in self._checkpoint_keys and not name.startswith((
+                "point_decoder.", "surface_fusion.", "height_head.", "point_head."
+            )):
+                parameter.requires_grad_(False)
+
+    def trainable_state(self):
+        keys = getattr(self, "_checkpoint_keys", None)
+        if keys is None:
+            return super().trainable_state()
+        return {name: param.detach() for name, param in self.named_parameters() if name in keys}
+
     def load_stage2_state(self, state):
         current = self.trainable_state()
         new = ("point_decoder.", "surface_fusion.", "height_head.", "point_head.")

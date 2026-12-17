@@ -8,6 +8,7 @@ from torch.nn import functional as F
 from geometry.enu_bundle import pixel_affine
 from geometry.phase1_geometry import SIZE
 from loss.enu_affine_objective import affine_objective
+from loss.enu_height_structure import height_regions, height_structure
 from loss.enu_surface_supervision import surface_shape
 from loss.phase1_labels import VISIBLE
 from model.enu_stage3_reconstruction import unproject_surface
@@ -253,10 +254,33 @@ def stage3_objective(model, inputs, labels, geometry, cfg, *, generator=None, ex
             normal_weight = options["loss_weights"].get("height_normal", 0.)
             if not normal_weight:
                 rpc_points = rpc_points.detach()
+            physical_truth = similarity.inverse(truth) if similarity is not None else truth
+            structure = supervision.get("structure")
+            raised = None
+            if structure is not None:
+                regions = height_regions(physical_truth, truth_valid, structure["ground_window"])
+                up = surface["up"]
+                if similarity is not None:
+                    up = similarity.inverse_up(up)
+                structured, structured_metrics, structured_support = height_structure(
+                    up, physical_truth, truth_valid, surface["image_valid"], regions, structure,
+                )
+                if options["loss_weights"].get("point_ground_abs_m", 0.):
+                    ground_loss, _, ground_count = residual_stats(point_error, point_valid & regions[0])
+                    structured["point_ground_abs_m"] = ground_loss
+                    structured_support["point_ground_abs_m"] = int(ground_count)
+                for key, loss in structured.items():
+                    weight = options["loss_weights"].get(key, 0.)
+                    if weight:
+                        losses[key] = loss
+                        total = total + weight * ramp * loss
+                metrics.update(structured_metrics)
+                support.update(structured_support)
+                if structure["normal_balance"]:
+                    raised = regions[1]
             shape_loss, shape_support, shape_metrics, shape_preview = surface_shape(
                 similarity.inverse(rpc_points) if similarity is not None else rpc_points,
-                similarity.inverse(truth) if similarity is not None else truth,
-                surface["rpc_valid"], truth_valid, supervision, export=export,
+                physical_truth, surface["rpc_valid"], truth_valid, supervision, export=export, raised=raised,
             )
             if normal_weight:
                 losses["height_normal"] = shape_loss

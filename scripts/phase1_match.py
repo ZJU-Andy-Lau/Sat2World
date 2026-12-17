@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
 import errno
 import faulthandler
@@ -31,6 +31,7 @@ from engine.enu_ddp import (amp_context, check_single_node, cpu_control_group, g
                             primary_result, resolve_precision, train_distributed, truncate_event_log)
 from engine.phase1_logging import format_batch_line
 from loss.phase1_objective import MatchStatistics, matching_objective
+from loss.enu_height_structure import STRUCTURE_METRICS, STRUCTURE_TERMS
 from model.phase1_matcher import Phase1Matcher
 from third_party import vggt_omega
 
@@ -115,17 +116,34 @@ def enu_data_config(cfg):
 
 def validate_surface_supervision(geometry, side):
     options = geometry.get("surface_supervision")
+    structured = any(geometry.get("loss_weights", {}).get(key, 0.) for key in STRUCTURE_TERMS)
     weight = geometry.get("loss_weights", {}).get("height_normal", 0.)
     if options is None:
-        if weight:
-            raise ValueError("height_normal requires surface_supervision")
+        if weight or structured:
+            raise ValueError("height shape losses require surface_supervision")
         return
     numeric = ("normal_max_jump_m", "plane_max_truth_rms_m", "target_affine_grad")
     steps = ("target_affine_warmup_updates", "target_affine_ramp_updates")
-    if not (isinstance(options, dict) and options.keys() == {
+    if not (isinstance(options, dict) and options.keys() - {"structure"} == {
         "cross_reprojection_source", "normal_scales", "plane_block", *numeric, *steps,
     }):
         raise ValueError("invalid surface_supervision fields")
+    structure = options.get("structure")
+    if structure is None:
+        if structured:
+            raise ValueError("height structure losses require surface_supervision.structure")
+    elif (not isinstance(structure, dict) or structure.keys() != {
+        "normal_balance", "ground_window", "anchor_window", "plane_blocks", "plane_rms_m", "step_min_m"
+    } or any(type(structure[k]) not in (int, float) or not math.isfinite(structure[k])
+             for k in ("normal_balance", "plane_rms_m", "step_min_m"))
+        or not 0 <= structure["normal_balance"] <= 1
+        or min(structure["plane_rms_m"], structure["step_min_m"]) <= 0
+        or any(type(structure[k]) is not int or not 3 <= structure[k] <= side or structure[k] % 2 != 1
+               for k in ("ground_window", "anchor_window"))
+        or not isinstance(structure["plane_blocks"], (tuple, list)) or not structure["plane_blocks"]
+        or not all(type(k) is int and 3 <= k <= side for k in structure["plane_blocks"])
+    ):
+        raise ValueError("invalid height structure options")
     if not all(type(options[key]) in (int, float) and math.isfinite(options[key]) for key in numeric):
         raise ValueError("surface_supervision thresholds and gradient gain must be finite numbers")
     if options["normal_max_jump_m"] <= 0 or options["plane_max_truth_rms_m"] <= 0:
@@ -145,6 +163,10 @@ def validate_surface_supervision(geometry, side):
 def validate_config(cfg):
     data, model, matching, train = (cfg[name] for name in ("data", "model", "matching", "train"))
     enu = cfg.get("pipeline") == "enu"
+    if type(train.get("reconstruction_only", False)) is not bool or (
+        train.get("reconstruction_only", False) and not (enu and stage3(cfg))
+    ):
+        raise ValueError("reconstruction_only requires a stage-three configuration")
     if enu:
         data = enu_data_config(cfg)
     height_jitter = data.get("height_jitter_m", 0.)
@@ -326,6 +348,8 @@ def validate_config(cfg):
                         raise ValueError("paired training requires positive affine_delta_px weight")
                 if geometry.get("loss_weights", {}).get("affine_direct_px", 1.) <= 0:
                     raise ValueError("affine-only training requires positive affine_direct_px weight")
+            if reconstruct_enu:
+                loss_names.update(STRUCTURE_TERMS)
             if any(key not in loss_names or not math.isfinite(value) or value < 0
                    for key, value in geometry.get("loss_weights", {}).items()):
                 raise ValueError("unknown geometry loss or invalid loss weight")
@@ -606,8 +630,16 @@ def validate(model, samples, cfg, device, work, step, kind, *, monitor=None, cur
               "scene_macro_accuracy_2px": sum(usable_scenes) / len(usable_scenes) if usable_scenes else None}
     geometry = [sample["geometry"] for sample in reports if "geometry" in sample]
     if geometry:
-        values["geometry"] = {key: float(np.mean([g[key] for g in geometry if g[key] is not None]))
-                              for key in geometry[0] if any(g[key] is not None for g in geometry)}
+        observations = defaultdict(list)
+        for sample_metrics in geometry:
+            for key, value in sample_metrics.items():
+                if not isinstance(value, (int, float)):
+                    continue
+                if math.isfinite(value):
+                    observations[key].append(value)
+                else:
+                    sample_metrics[key] = None
+        values["geometry"] = {key: float(np.mean(items)) for key, items in observations.items()}
         metrics["geometry"] = values["geometry"]
     atomic_json(work / f"{kind}_{step:06d}.json", values)
     event = {"event": kind, "step": step, "metrics": metrics, **memory_report(device)}
@@ -684,6 +716,8 @@ def _assert_gradient_paths(model, groups, cfg):
                 required.append("reference_camera_embedding")
             if cfg["geometry"].get("separate_height_head"):
                 required.extend(("height_head", "descriptor", "fine_rgb"))
+    if stage3(cfg) and cfg["train"].get("reconstruction_only"):
+        required = ["point_decoder", "surface_fusion", "point_head", "height_head"]
     if not all(groups.get(name, 0) > 0 for name in required):
         raise RuntimeError(f"training loss failed to reach required parameter groups {required}: {groups}")
 
@@ -720,6 +754,8 @@ def _geometry_errors(cfg, extra):
                     "rpc_cross_low_px", "rpc_cross_medium_px", "rpc_cross_high_px",
                     "final_cross_low_px", "final_cross_medium_px", "final_cross_high_px",
                 )})
+            if (cfg["geometry"].get("surface_supervision") or {}).get("structure"):
+                errors.update({key: extra.get(key) for key in STRUCTURE_METRICS})
     return errors
 
 
@@ -1281,6 +1317,8 @@ def _main(args, cleanup):
     if epochs is not None:
         schedule["schedule_updates"] = planned_updates
         schedule["warmup_updates"] = min(schedule["warmup_updates"], planned_updates)
+    if options.get("reconstruction_only"):
+        model.freeze_calibration()
     optimizer = stage_optimizer(model, options)
     scheduler = stage_scheduler(optimizer, schedule)
     scaler = grad_scaler(precision) if distributed else None
