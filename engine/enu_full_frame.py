@@ -287,3 +287,4 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
         lines.append(f"![{name}](renders/{name}/rgb.png)")
     (out/"report.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
     print(f"[done] {out}/report.md ({summary['elapsed_s']:.1f}s)", flush=True)
+    return summary

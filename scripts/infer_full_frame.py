@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 import torch
 
-from dataset.enu_full_frame import build_inputs, plan_windows, read_views
+from dataset.enu_full_frame import build_inputs, indexed_directories, plan_windows, read_views
 from dataset.enu_epoch_dataset import _reference_origin
 from dataset.phase1_dataset import UnusableCrop, cached_rpc
 from engine.enu_ddp import amp_context, resolve_precision
@@ -24,7 +24,9 @@ from scripts.phase1_match import atomic_json, run_metadata, stage3
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--input", type=Path, required=True)
-    p.add_argument("--scene-id", type=int, required=True)
+    scene = p.add_mutually_exclusive_group(required=True)
+    scene.add_argument("--scene-id", type=int)
+    scene.add_argument("--all-scenes", action="store_true", help="Process every scene sequentially on one GPU")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--omega-weights", type=Path, default=Path("weights/vggt_omega_1b_512.pt"))
     p.add_argument("--output", type=Path, required=True)
@@ -128,28 +130,14 @@ def encode(model, kind, groups, views, data, device, precision, batch_size, cach
     return observations
 
 
-@torch.inference_mode()
-def main():
-    args = parse_args()
-    import warnings
-    from rasterio.errors import NotGeoreferencedWarning
-    warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)
-    torch.set_num_threads(2)
+def infer_scene(args, model, cfg, kind, device, precision, checkpoint_step, *, scene_dir=None):
     start = time.monotonic()
     out = args.output
     out.mkdir(exist_ok=True, parents=True)
     if any(out.iterdir()) and not (args.resume and (out/"run.json").exists()):
         raise ValueError("use an empty directory or --resume with an existing run")
-    state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    kind, weights = checkpoint_kind(state)
-    cfg = state["config"]
-    if not stage3(cfg):
-        raise ValueError("full-frame inference needs a stage-three or stage-four checkpoint")
-    if kind != "gaussians" and args.export_ply:
-        raise ValueError("--export-ply requires Gaussian weights")
-    device = torch.device("cuda:0")
-    precision = resolve_precision(device, args.precision)
-    all_views = read_views(args.input, args.scene_id, out)
+    torch.cuda.reset_peak_memory_stats(device)
+    all_views = read_views(args.input, args.scene_id, out, scene_dir=scene_dir)
     if not set(args.holdout) <= all_views.keys():
         raise ValueError("unknown heldout view")
     views = {i: v for i, v in all_views.items() if i not in args.holdout and min(v.full_hw) >= 512}
@@ -159,33 +147,86 @@ def main():
     digest = signature(args, all_views, groups, precision)
     if (out/"run.json").exists() and json.loads((out/"run.json").read_text())["signature"] != digest:
         raise ValueError("input files, checkpoint, precision or window plan changed")
-    provenance = run_metadata(args.omega_weights.resolve(strict=True))
-    if (state["immutable"]["weight_sha256"] != provenance["weights_sha256"] or
-            state["immutable"]["omega_commit"] != provenance["omega_commit"]):
-        raise ValueError("checkpoint and Omega differ")
     global_h = float(np.median([g["origin"][2] for g in groups]))
     frame = ENUFrame.at(_reference_origin(views[ref], (0, 0, *views[ref].full_hw), global_h))
     rpcs, fits = {}, {}
     for i, v in all_views.items():
         rpcs[i], fits[i] = fit_enu_rpc(cached_rpc(v.rpc_path), frame, v.full_hw, cfg["data"]["fit"])
     atomic_json(out/"run.json", {"args": json.loads(json.dumps(vars(args), default=str)), "reference": ref,
-                "checkpoint_step": state.get("progress", {}).get("step"), "kind": kind, "signature": digest,
+                "checkpoint_step": checkpoint_step, "kind": kind, "signature": digest,
                 "scene_origin": frame.origin.tolist(), "full_rpc_fit": fits, "precision": precision, "plan": plan})
     cache = out/"cache"
     cache.mkdir(exist_ok=True)
     for i, mask in masks.items():
         Image.fromarray(mask).save(out/f"coverage_{i}.png")
-    model = load_model(args, state, kind, weights, device)
-    del state, weights
     observations = encode(model, kind, groups, views, cfg["data"], device, precision, args.batch_size, cache)
     (out/"windows.jsonl").write_text("".join(json.dumps(g)+"\n" for g in groups))
     if not observations[ref]:
         raise ValueError("all planned groups failed, see windows.jsonl")
     if args.encode_only:
-        return
+        return {"groups": sum("failure" not in group for group in groups),
+                "failed": sum("failure" in group for group in groups)}
     from engine.enu_full_frame import reconstruct
-    reconstruct(model, cfg, kind, device, precision, args, all_views, views, groups, observations,
-                frame, ref, rpcs, start)
+    return reconstruct(model, cfg, kind, device, precision, args, all_views, views, groups, observations,
+                       frame, ref, rpcs, start)
+
+
+@torch.inference_mode()
+def main():
+    args = parse_args()
+    import warnings
+    from rasterio.errors import NotGeoreferencedWarning
+    warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)
+    torch.set_num_threads(2)
+
+    scenes = indexed_directories(args.input, "scene")
+    if not scenes or (not args.all_scenes and args.scene_id not in scenes):
+        raise ValueError(f"requested scenes do not exist under {args.input}")
+    if args.all_scenes:
+        args.output.mkdir(parents=True, exist_ok=True)
+        if any(args.output.iterdir()) and not args.resume:
+            raise ValueError("use an empty dataset output directory or --resume")
+    state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    kind, weights = checkpoint_kind(state)
+    cfg = state["config"]
+    if not stage3(cfg):
+        raise ValueError("full-frame inference needs a stage-three or stage-four checkpoint")
+    if kind != "gaussians" and args.export_ply:
+        raise ValueError("--export-ply requires Gaussian weights")
+    device = torch.device("cuda:0")
+    precision = resolve_precision(device, args.precision)
+    provenance = run_metadata(args.omega_weights.resolve(strict=True))
+    if (state["immutable"]["weight_sha256"] != provenance["weights_sha256"] or
+            state["immutable"]["omega_commit"] != provenance["omega_commit"]):
+        raise ValueError("checkpoint and Omega differ")
+    checkpoint_step = state.get("progress", {}).get("step")
+    print(f"[model] loading {kind}, checkpoint update={checkpoint_step}, precision={precision}", flush=True)
+    model = load_model(args, state, kind, weights, device)
+    del state, weights
+    if not args.all_scenes:
+        infer_scene(args, model, cfg, kind, device, precision, checkpoint_step, scene_dir=scenes[args.scene_id])
+        return
+
+    rows = []
+    failures = 0
+    for scene, folder in scenes.items():
+        scene_args = argparse.Namespace(**{**vars(args), "scene_id": scene, "output": args.output / f"scene_{scene}"})
+        row = {"scene_id": scene, "output": scene_args.output.name}
+        print(f"[dataset] {len(rows)+1}/{len(scenes)} scene={scene}", flush=True)
+        try:
+            row["summary"] = infer_scene(scene_args, model, cfg, kind, device, precision, checkpoint_step,
+                                         scene_dir=folder)
+            row["status"] = "encoded" if args.encode_only else "complete"
+        except Exception as exc:
+            row.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+            failures += 1
+            print(f"[dataset] scene {scene} failed: {row['error']}", flush=True)
+        rows.append(row)
+        atomic_json(args.output / "dataset_summary.json", {"checkpoint_step": checkpoint_step, "kind": kind,
+                    "precision": precision, "total": len(scenes), "processed": len(rows),
+                    "failed": failures, "scenes": rows})
+    if failures:
+        raise RuntimeError(f"{failures}/{len(scenes)} scenes failed; see {args.output / 'dataset_summary.json'}")
 
 
 if __name__ == "__main__":

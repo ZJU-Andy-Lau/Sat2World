@@ -9,7 +9,7 @@ from torch.nn.functional import avg_pool2d
 
 from dataset.enu_dataset import enu_ray_grid
 from dataset.enu_epoch_dataset import _footprint, _reference_origin, _window_at_anchor, footprint_iou
-from dataset.io import ViewRecord, read_height_tif, read_image_tif
+from dataset.io import ViewRecord, _match_dir_name, read_height_tif, read_image_tif
 from dataset.phase1_dataset import cached_rpc, UnusableCrop
 from geometry.enu_rpc import CropCamera, ENUFrame, fit_enu_rpc
 from geometry.phase1_geometry import GRID, PATCH, SIZE
@@ -29,17 +29,33 @@ def embedded_rpc(tags):
     return "".join(f"{k}: {v}\n" for k, v in rows)
 
 
-def read_views(root, scene, out):
-    folders = [p for p in Path(root).glob("scene_*") if p.name[6:].isdigit() and int(p.name[6:]) == scene]
-    if len(folders) != 1:
-        raise ValueError(f"expected exactly one scene {scene} under {root}")
+def indexed_directories(root, prefix):
+    """Resolve numeric directory IDs, including zero padding and gaps."""
+    folders = {}
+    for path in Path(root).iterdir():
+        if not path.is_dir():
+            continue
+        index = _match_dir_name(path.name, prefix)
+        if index is None:
+            continue
+        if index in folders:
+            raise ValueError(f"duplicate {prefix} ID {index}: {folders[index]} and {path}")
+        folders[index] = path
+    return dict(sorted(folders.items()))
+
+
+def read_views(root, scene, out, *, scene_dir=None):
+    if scene_dir is None:
+        folders = indexed_directories(root, "scene")
+        if scene not in folders:
+            raise ValueError(f"no scene {scene} under {root}")
+        scene_dir = folders[scene]
     views = {}
-    for p in sorted(folders[0].glob("view_*")):
-        i = int(p.name[5:])
-        rgb = [f for f in p.iterdir() if f.suffix.lower() in (".tif", ".tiff")
+    for i, p in indexed_directories(scene_dir, "view").items():
+        rgb = [f for f in p.iterdir() if f.is_file() and f.suffix.lower() in (".tif", ".tiff")
                and (f.stem.startswith("image_") or "_RGB_" in f.stem.upper())]
-        if len(rgb) != 1 or i in views:
-            raise ValueError(f"ambiguous RGB or view ID in {p}")
+        if len(rgb) != 1:
+            raise ValueError(f"expected exactly one RGB in {p}")
         rpc = p / f"rpc_{scene}_{i}.txt"
         with rasterio.open(rgb[0]) as src:
             if not rpc.is_file():

@@ -6,6 +6,36 @@
 
 在仓库根目录运行。环境沿用 geo，另需 pyproj 3.x，阶段四需要 gsplat。只使用来自可信来源的权重和推理缓存。
 
+### 从原始 JAX 全幅 RGB/XYZ 整理并批量测试
+
+对每个 `scene_<id>/view_<id>` 中的一对 `JAX_Tile_*_RGB_*.tif` 和 `JAX_Tile_*_XYZ_*.tif`，使用下面的转换命令。场景和视图的十进制 ID 可以有前导零、缺号或乱序，输出保留原数值。例如 `scene_00917/view_0077` 生成 `scene_917/view_77/image_917_77.tif`、`height_917_77.tif` 和 `rpc_917_77.txt`。RGB 与 XYZ 按原始影像文件名配对，目录 ID 和文件名后缀可以不同。每个配对校验像素尺寸，直接提取 XYZ 第三波段的 WGS84 椭球高，使用原始三波段掩码和有限值判定有效区域，输出为单波段 float32 TIFF，NoData 为 NaN。RPC 从 RGB 的内嵌标签按原精度提取。
+
+```bash
+python -m scripts.prepare_full_frame_data \
+  ./data/JAX_full_raw ./data/JAX_full_prepared \
+  --rgb-mode symlink --workers 4 --resume
+```
+
+`--rgb-mode symlink` 使用指向原 RGB 的绝对软链接，保持原生像素和元数据并节省存储，需要原数据路径可用。需要独立复制数据时使用 `--rgb-mode copy`。`--resume` 按每个视图的原文件路径、大小、时间戳和输出清单验证并复用已完成的转换。每个视图完成后原子发布目录，最终写 `manifest.json`，记录原始 XYZ 对应关系和有效高程数量。
+
+在单 GPU 上对整理后的全部场景顺序推理，模型只加载一次。每个场景的结果独立保存在 `scene_<id>`，整个测试的完成或失败状态以及各场景指标写入 `dataset_summary.json`。用 `--scene-id 917` 替换 `--all-scenes` 可以只测试一个指定场景。省略参考视图参数时每个场景自动选取实际可用的参考 ID。每次输入至少三张有足够重叠且边长不小于 512 的视图。如果个别场景失败，批量测试会记录原因并继续，最终返回非零状态。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=2 python -m scripts.infer_full_frame \
+  --input ./data/JAX_full_prepared --all-scenes \
+  --checkpoint ./weights/stage3_enu_ray_relative_normal_finetune_100ep/last.pt \
+  --omega-weights ./weights/vggt_omega_1b_512.pt \
+  --height-mode reference-p20 --evaluate \
+  --precision auto --batch-size 1 --overlap 0.25 --correction auto \
+  --output ./work_dirs/jax_full_inference --resume
+```
+
+传入含高斯头的阶段四 checkpoint 时自动进行整景高斯融合、原生卫星和低视角渲染。此时可附加 `--export-ply`，导出标准高斯 PLY。默认输出每视图的 Gaussian NPZ。V100 单卡使用 FP16，A100 和 RTX 4090 等支持 BF16 的卡使用 BF16。`--batch-size 1` 限制每次神经编码的窗口数。幅面和视图数量仍决定整景融合、投影的显存和主存需求。`--resume` 复用已完成的神经窗口预测并重新融合、评分。
+
+本测试中的 `reference-p20` 以参考图的局部真值高程分位数作为高程先验。已有独立高程基准时使用 `--height-m` 或 `--height-dsm` 替代。`--evaluate` 在整景输出后比较真值。全幅 XY/XYZ 指标沿用原 RPC 和椭球高反投影的口径，原始 XYZ 的局部 X/Y 坐标系保存在原文件中，转换清单可用于后续独立配准评估。
+
+### 单场景推理
+
 已校准的样例可直接使用带内嵌 RPC 的原始卫星 TIFF，提供椭球高基准即可。以下 -22 m 仅适用于本例，生产时换成测区的先验值。
 
 ```bash
