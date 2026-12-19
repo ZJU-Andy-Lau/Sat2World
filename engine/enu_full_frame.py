@@ -245,6 +245,11 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
     corrections, calibration = calibrate(views, ref, observations, rpcs, args.correction)
     atomic_json(out/"calibration.json", calibration)
     print("[calibrate]", {i: v["selected"] for i, v in calibration.items()}, flush=True)
+    track_metrics = None
+    if args.evaluate:
+        from engine.full_frame_track_evaluation import evaluate_calibration_tracks
+
+        track_metrics = evaluate_calibration_tracks(all_views, frame, corrections, out/"calibration_tracks", args)
     usable = [g for g in groups if "failure" not in g]
     work = merge_windows(model, cfg, kind == "gaussians", usable, views, corrections, frame, device, precision, out/"cache")
     (out/"windows.jsonl").write_text("".join(json.dumps(g)+"\n" for g in groups))
@@ -255,6 +260,9 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
     reports, scene = export_geometry(out, work, views, frame, args, device)
     summary = dict(views=reports, scene=scene, groups=len(usable), failed=len(groups)-len(usable),
                    min_iou=min(g["iou"] for g in usable), min_corrected_iou=min(g["corrected_iou"] for g in usable))
+    if track_metrics is not None:
+        summary["calibration_tracks"] = {key: track_metrics[key] for key in
+                                         ("status", "generated_tracks", "paired_tracks", "paired_observations", "overall")}
     atomic_json(out/"geometry.json", summary)
     if kind == "gaussians":
         field = assemble_field(work, cfg["stage4"], out, device)
@@ -279,6 +287,9 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
                      f"{scores} | [查看](geometry/view_{i}/height.png) |")
     if scene["confirmed_points"]:
         lines += ["", "[整景点云](geometry/cloud_enu.ply) · [DSM](geometry/dsm.png)"]
+    if track_metrics is not None:
+        lines += ["", "## 几何校正 tracks 评估", f"共同求解 tracks 数 {track_metrics['paired_tracks']}，状态 `{track_metrics['status']}`。",
+                  "[重投影误差表格及原图箭头](calibration_tracks/report.md)"]
     for name, row in summary.get("renders", {}).items():
         label = "留出" if row.get("heldout") else "回渲染" if "psnr" in row else "合成视角"
         lines += ["", f"### {name} · {label}", f"覆盖率 {row['coverage']:.2%}"]

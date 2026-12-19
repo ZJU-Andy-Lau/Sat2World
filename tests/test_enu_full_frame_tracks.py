@@ -1,0 +1,151 @@
+"""Control-track geometry, free intersection and report consistency."""
+
+import csv
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+from PIL import Image
+import pytest
+import torch
+
+from geometry.enu_rpc import ENUFrame
+from geometry.full_frame_tracks import ControlTracks, build_tracks, triangulate_tracks
+from geometry.phase1_geometry import apply_pixel_transform
+
+
+class LinearRPC:
+    HEIGHT_OFF = 0.
+
+    def __init__(self, sensitivity, bias=None):
+        self.sensitivity = torch.tensor(sensitivity, dtype=torch.double)
+        self.bias = torch.eye(3, dtype=torch.double) if bias is None else torch.as_tensor(bias, dtype=torch.double)
+
+    def project_with_denominators(self, lat, lon, height):
+        rc = torch.stack(((lat-30.)*100000. + 128., (lon+81.)*100000. + 160.), -1)
+        rc = apply_pixel_transform(rc + height[..., None]*self.sensitivity, self.bias)
+        return rc[:, 1], rc[:, 0], torch.ones_like(lat), torch.ones_like(lat)
+
+    def RPC_PHOTO2OBJ(self, samp, line, height):
+        rc = apply_pixel_transform(torch.stack((line, samp), -1), self.bias.inverse()) - height[..., None]*self.sensitivity
+        return (rc[:, 0]-128.)/100000.+30., (rc[:, 1]-160.)/100000.-81.
+
+
+@pytest.fixture
+def scene(tmp_path, monkeypatch):
+    from geometry import full_frame_tracks as geometry
+    from engine import full_frame_track_evaluation as evaluation
+
+    ids, hw = (4, 23, 77, 912), (256, 320)
+    clean, noisy, views, truth_views, matrices = {}, {}, {}, {}, {}
+    for i, sensitivity in zip(ids, ((0., 0.), (.5, -.25), (-.35, .45), (.3, .55))):
+        clean[i] = LinearRPC(sensitivity)
+        d = np.eye(3)
+        if i != ids[0]:
+            d[:2, :2] += np.array(((i % 3 * .004, -.002), (.003, -.003)))
+            d[:2, 2] = (6. if i % 2 else -4., -5. if i % 3 else 3.)
+        noisy[i], matrices[i] = LinearRPC(sensitivity, d), np.linalg.inv(d)
+        for name, collection in (("input", views), ("truth", truth_views)):
+            rpc = tmp_path/f"{name}_{i}.txt"
+            rpc.write_text(name)
+            collection[i] = SimpleNamespace(view_id=i, full_hw=hw, rpc_path=str(rpc), image_path=f"rgb_{i}", height_path=f"h_{i}")
+
+    def height(path):
+        h = torch.full((1, *hw), 7.)
+        if path == "h_912":
+            h[:, :80, :110] = 25.  # Occlusion inconsistent with the other views.
+        return h, torch.ones_like(h)
+
+    def image(path, *, return_valid_mask=False):
+        rgb = torch.full((3, *hw), .5)
+        return (rgb, torch.ones(hw, dtype=torch.bool)) if return_valid_mask else rgb
+
+    monkeypatch.setattr(geometry, "read_height_tif", height)
+    monkeypatch.setattr(geometry, "read_image_tif", image)
+    monkeypatch.setattr(evaluation, "read_image_tif", image)
+    monkeypatch.setattr(evaluation, "read_views", lambda *a, **kw: truth_views)
+    by_path = {v.rpc_path: noisy[i] for i, v in views.items()} | {v.rpc_path: clean[i] for i, v in truth_views.items()}
+    monkeypatch.setattr(evaluation, "cached_rpc", by_path.__getitem__)
+    return views, truth_views, noisy, clean, matrices, ENUFrame.at([30., -81., 0.])
+
+
+def test_truth_tracks_and_unconstrained_intersection(scene):
+    views, truth_views, noisy, clean, matrices, frame = scene
+    tracks = build_tracks(truth_views, clean, frame, count=160)
+    assert len(tracks.truth) == 160 and (tracks.visible.sum(1) >= 3).all()
+    assert (~tracks.visible[:, -1]).any() and tracks.visible[:, -1].any()
+    repeated = build_tracks(truth_views, clean, frame, count=160)
+    torch.testing.assert_close(tracks.truth, repeated.truth)
+    torch.testing.assert_close(tracks.pixels, repeated.pixels, equal_nan=True)
+    baseline = triangulate_tracks(tracks, noisy, frame, {i: np.eye(3) for i in views})
+    corrected = triangulate_tracks(tracks, noisy, frame, matrices)
+    assert set(baseline.status) == set(corrected.status) == {"ok"}
+    before = (baseline.projected - tracks.pixels).norm(dim=-1)[tracks.visible]
+    after = (corrected.projected - tracks.pixels).norm(dim=-1)[tracks.visible]
+    assert float(before.mean()) > 1. and float(after.max()) < 1e-4
+    assert (corrected.points-tracks.truth).norm(dim=-1).max() < 1e-3
+    assert torch.isnan(corrected.projected[~tracks.visible]).all()
+    shifted = ControlTracks(tracks.view_ids, tracks.anchor, tracks.truth+1000., tracks.pixels, tracks.visible)
+    torch.testing.assert_close(triangulate_tracks(shifted, noisy, frame, matrices).points, corrected.points)
+
+
+def test_weak_geometry_is_reported():
+    rpc = {i: LinearRPC((0., 0.)) for i in (8, 17, 19)}
+    frame = ENUFrame.at([30., -81., 0.])
+    obs = torch.tensor([[[100., 120.]]*3], dtype=torch.double)
+    tracks = ControlTracks(tuple(rpc), torch.tensor([8]), torch.tensor([[100., 100., 75.]]), obs,
+                           torch.ones((1, 3), dtype=torch.bool))
+    result = triangulate_tracks(tracks, rpc, frame, {i: np.eye(3) for i in rpc})
+    assert result.status == ("weak_geometry",)
+    assert torch.isnan(result.points).all() and torch.isnan(result.projected).all()
+
+
+def test_rpc_file_adjustment_preserves_double_precision():
+    from geometry.rpc import RPCModelParameterTorch
+
+    data = torch.zeros(170, dtype=torch.double)
+    data[:10] = torch.tensor([0, 0, 30, -81, 0, 1000, 1000, .01, .01, 100], dtype=torch.double)
+    data[[30, 70, 110, 150, 12, 51, 91, 132]] = 1.
+    parameters = (2.4321532, .00131, -.00227, -3.7462351, .00315, .00443)
+    text = "".join(f"P{i}: {float(v):.17g}\n" for i, v in enumerate(data))
+    text += "\nRFM_CORRECTION_PARAMETERS:\n" + "".join(f"A{i}: {v:.17g}\n" for i, v in enumerate(parameters))
+    rpc = RPCModelParameterTorch()
+    rpc.load_from_text(text)
+    a, b, c, d, e, f = parameters
+    expected = torch.tensor([[1-c, -b, -a], [-f, 1-e, -d]], dtype=torch.double)
+    torch.testing.assert_close(rpc.adjust_params, expected, atol=1e-12, rtol=0.)
+
+
+def test_report_uses_one_shared_track_set_and_exports_every_view(scene, tmp_path):
+    from engine.full_frame_track_evaluation import evaluate_calibration_tracks, pooled_track_statistics
+
+    views, _, _, _, matrices, frame = scene
+    args = SimpleNamespace(scene_id=917, track_truth_root=Path("clean"), track_count=140,
+                           track_min_views=3, track_height_tolerance=3., track_surface_relief=6., track_arrow_scale=10.)
+    output = tmp_path / "report"
+    result = evaluate_calibration_tracks(views, frame, matrices, output, args)
+    assert result["status"] == "complete" and result["paired_tracks"] == 140
+    assert not result["truth_rpc_same_as_input"]
+    assert result["overall"]["before"]["mean_px"] > 1.
+    assert result["overall"]["after"]["mean_px"] < 1e-4
+    with (output / "observations.csv").open() as file:
+        rows = list(csv.DictReader(file))
+    assert len(rows) == result["paired_observations"] == result["observations"]
+    for row in rows:
+        for name in ("before", "after"):
+            dr = float(row[f"{name}_row"])-float(row["truth_row"])
+            dc = float(row[f"{name}_col"])-float(row["truth_col"])
+            assert np.hypot(dr, dc) == pytest.approx(float(row[f"{name}_error_px"]))
+    with (output / "tracks.csv").open() as file:
+        track_rows = list(csv.DictReader(file))
+    assert len(track_rows) == 140 and all(r["after_ellipsoid_m"] for r in track_rows)
+    with (output / "views.csv").open() as file:
+        assert [int(r["view_id"]) for r in csv.DictReader(file)] == list(views)
+    for i in views:
+        for name in ("corrected", "before_x10", "corrected_x10"):
+            with Image.open(output / f"view_{i}_{name}.png") as image:
+                assert image.size == (320, 256)
+    assert (output / "track_view_errors_px.csv").is_file()
+    pooled = pooled_track_statistics([output, output])
+    assert pooled["paired_observations"] == 2*result["paired_observations"]
+    assert pooled["overall"]["before"]["median_px"] == result["overall"]["before"]["median_px"]

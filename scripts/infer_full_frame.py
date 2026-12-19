@@ -14,6 +14,7 @@ from dataset.enu_full_frame import build_inputs, indexed_directories, plan_windo
 from dataset.enu_epoch_dataset import _reference_origin
 from dataset.phase1_dataset import UnusableCrop, cached_rpc
 from engine.enu_ddp import amp_context, resolve_precision
+from engine.full_frame_track_evaluation import add_track_arguments, pooled_track_statistics, validate_track_arguments
 from geometry.enu_bundle import pixel_affine
 from geometry.phase1_geometry import SIZE
 from geometry.enu_rpc import ENUFrame, fit_enu_rpc, RPCFitError
@@ -48,6 +49,7 @@ def parse_args():
     p.add_argument("--dsm-resolution", type=float, default=.5)
     p.add_argument("--resume", action="store_true", help="Reuse complete neural predictions in this output")
     p.add_argument("--evaluate", action="store_true", help="Read per-view heights only after inference for scoring")
+    add_track_arguments(p)
     p.add_argument("--export-ply", action="store_true", help="Also export a standard 3DGS PLY")
     p.add_argument("--encode-only", action="store_true")
     a = p.parse_args()
@@ -55,6 +57,7 @@ def parse_args():
             or not 0 <= a.overlap < 1 or not 0 < a.dsm_resolution < 100
             or (a.height_m is not None and not math.isfinite(a.height_m))):
         p.error("invalid height, size, overlap or window count")
+    validate_track_arguments(p, a)
     return a
 
 
@@ -225,6 +228,13 @@ def main():
         atomic_json(args.output / "dataset_summary.json", {"checkpoint_step": checkpoint_step, "kind": kind,
                     "precision": precision, "total": len(scenes), "processed": len(rows),
                     "failed": failures, "scenes": rows})
+    if args.evaluate and not args.encode_only:
+        completed = [row for row in rows if row["status"] == "complete"]
+        pooled = pooled_track_statistics(args.output / row["output"] / "calibration_tracks" for row in completed)
+        atomic_json(args.output / "dataset_track_summary.json", {"checkpoint_step": checkpoint_step,
+                    "total": len(scenes), "completed_scenes": len(completed), **pooled,
+                    "scenes": [{"scene_id": row["scene_id"], "status": row["status"],
+                                **row.get("summary", {}).get("calibration_tracks", {})} for row in rows]})
     if failures:
         raise RuntimeError(f"{failures}/{len(scenes)} scenes failed; see {args.output / 'dataset_summary.json'}")
 

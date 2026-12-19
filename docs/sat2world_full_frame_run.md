@@ -101,6 +101,43 @@ D 的角点总位移不超过 10 px，逆矩阵受模型输出范围约束，本
 - gaussians/view_i.npz 保存 14 列属性和源像素，定义见 format.json。renders 下包括每个原生卫星视角、相对水平面 20° 和 45° 各四个方向及一个俯视图。每张图同时输出 alpha、场景 Up 和排序深度。卫星深度为全局最高 Up 加 1 再减当前 Up，针孔深度为相机 z。只在真实目标图的有效像素上计算渲染指标，未覆盖区域计入误差。
 - report.md 供浏览，summary.json、geometry.json 和 calibration.json 供数值分析。XY 与 XYZ 真值由原始 RPC 和 height 反算，无法独立检验原 RPC 的绝对定位精度。
 
+### 几何校正的多视 tracks 评估
+
+启用 `--evaluate` 时，在确定整景校正矩阵后自动生成固定真值连接点，并在校正前后相机上进行独立的前方交会。评估本身使用 CPU 双精度，不参与模型校正候选选择。默认目标为 300 条空间均匀分布、至少三视可见的 tracks。对于每张源图，在规则像素格网上从真值 height 和真值 RPC 反算物点，正向投影至其余视图，用图像有效掩码、双线性高程支持、局部高程起伏和目标高程一致性检查可见性。随后在公共 ENU 平面做最远点采样，去除距离不足 1 m 的重复点，优先保证各视图都存在观测。`--track-count` 必须大于 100，`--track-min-views` 默认 3，`--track-height-tolerance` 和 `--track-surface-relief` 分别默认为 3 m 和 6 m。几何条件不足导致共同成功的 tracks 不超过 100，或者有视图缺少共同有效观测时，报告会明确给出不完整状态。
+
+记输入 RPC 的精确正向投影为 \(f_i(X)\)，全幅像方校正矩阵为 \(A_i\)，固定真值像点为 \(p_{it}\)。对每条 track，在校正前令 \(A_i=I\)，校正后使用 `calibration.json` 中实际应用的 `applied` 矩阵。分别求解
+
+\[
+\hat X_t = \arg\min_{X\in\mathbb{R}^3}\sum_{i\in V_t}\left\|A_i f_i(X)-p_{it}\right\|_2^2.
+\]
+
+参数 \(X=(E,N,U)\) 是场景 ENU 米制坐标，计算时转为大地坐标并直接调用原始 RPC。该方式避免局部或全幅 ENU RPC 拟合近似影响亚像素评估。初始物点通过输入 RPC 的共同高度偏置和各观测射线求得，三个物方坐标均自由优化。每条 track 独立使用双精度 Levenberg–Marquardt，0.1 m 中心差分雅可比、最多 40 次迭代，检查投影有效性、奇异值比和收敛状态。所有满足可见性条件的像点都参加普通最小二乘。校正前后统一使用共同求解成功的 tracks 统计，不按残差大小截断。
+
+最终对每个观测保存 \(d_{it}=A_i f_i(\hat X_t)-p_{it}\) 的行、列有符号分量以及 \(e_{it}=\|d_{it}\|_2\)。`calibration_tracks` 目录包括 `observations.csv`（每条 track 和每张可见视图的坐标及误差）、`tracks.csv`（物方坐标、交会状态及每条 track 的统计）、`views.csv`（每视图统计）、`track_view_errors_px.csv`（按 track 和视图展开的前后误差矩阵）和 `summary.json`（全部共同有效观测的 MAE、中位数、RMSE、P90、P95、最大值和支持量）。不可见或无法交会的记录保留空项和状态。原图 `view_<id>_corrected.png` 以真实像素尺度从真值点画向重投影点。额外 `view_<id>_corrected_x10.png` 和 `view_<id>_before_x10.png` 默认放大位移十倍，标注 track 编号与原尺度距离，倍率由 `--track-arrow-scale` 控制。全数据集的 `dataset_track_summary.json` 合并各场景的实际共同观测重新计算分位数。
+
+使用输入 RPC 和 height 构造真值时，单位阵校正前的残差理论上接近零。该评估用于检验模型校正是否保持输入相机的几何一致性。已知独立的干净 RPC 时，通过 `--track-truth-root` 指向保留相同像素网格和视图 ID 的真值数据集，可以正确检验模型对输入 RPC 误差的修复效果。所有相机共有的绝对定位偏差可能由自由物方交会吸收，因此重投影残差衡量的是像方相容性，绝对精度还需要独立控制点。
+
+已有整景推理结果可以直接读取 `run.json` 和 `calibration.json`，在 CPU 重新生成上述评估，无需运行神经网络或渲染。
+
+```bash
+python -m scripts.evaluate_full_frame_tracks \
+  --input ./data/JAX_full_prepared \
+  --inference-dir ./work_dirs/jax_full_inference --all-scenes \
+  --track-count 300 --track-min-views 3 --track-arrow-scale 10
+```
+
+单个场景用 `--scene-id 917` 替换 `--all-scenes`。有独立干净 RPC 时同时添加 `--track-truth-root ./data/JAX_clean_prepared`。
+
+本机五视 2048×2048 样例的 300 条 tracks 共有 1394 个可见像点，全部通过双精度交会。以四个非参考视图各自约 3–6 px 的已知全幅仿射扰动构造输入，使用同一批独立干净 RPC 真值 tracks，得到以下结果。模型为高程结构微调后的阶段三 U3000，校正模式为 auto。已知逆仿射使用完全相同的观测表，用于检验评估的变换方向和求解正确性。
+
+| 策略 | MAE (px) | 中位数 (px) | P95 (px) |
+| --- | ---: | ---: | ---: |
+| 扰动输入 | 3.6624 | 3.7939 | 5.1608 |
+| 模型校正后 | 1.8514 | 1.9441 | 3.2801 |
+| 已知正确逆仿射 | 0.000242 | 0.000155 | 0.000686 |
+
+在无人工扰动的同源 RPC 上，模型校正后误差由 0.000242 px 变化至 0.4323 px。该样例说明独立真值与同源 RPC 评估的不同判读条件，不能据单场景推断全测试集的校正精度。
+
 ## 4. 本机验收
 
 本次用原阶段四 work_dirs/stage4_4090_512_full_100ep/last.pt 测试推理。另用阶段三 weights/stage3_enu_ray_relative_normal_finetune_100ep/last.pt 直接读取原始内嵌 RPC，给定 h = −22 m，自选参考 3，50 组均完成。阶段三、四的训练短测各完成两次更新，阶段三在第一步后退出再从游标 1 恢复到第二步，阶段四重新启动后恢复到已完成的游标 2。短测只验证训练链路，尚未证明重新训练后的泛化收益。

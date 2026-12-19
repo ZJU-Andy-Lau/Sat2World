@@ -14,9 +14,10 @@ VISIBLE = 1
 
 def _surface_at(height, valid, points, max_relief):
     finite = points.isfinite().all(dim=-1)
-    safe = points.nan_to_num().clamp(0, SIZE - 1)
+    bounds = points.new_tensor((height.shape[-2] - 1, height.shape[-1] - 1))
+    safe = points.nan_to_num().clamp_min(0).minimum(bounds)
     lo = safe.floor().long()
-    hi = (lo + 1).clamp(max=SIZE - 1)
+    hi = (lo + 1).minimum(bounds.long())
     rows = torch.stack((lo[:, 0], lo[:, 0], hi[:, 0], hi[:, 0]), dim=-1)
     cols = torch.stack((lo[:, 1], hi[:, 1], lo[:, 1], hi[:, 1]), dim=-1)
     samples = height[rows, cols]

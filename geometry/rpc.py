@@ -1,24 +1,6 @@
 import numpy as np
 import torch
 
-try:
-    import cv2  # type: ignore
-except Exception:  # pragma: no cover
-    cv2 = None
-
-
-def _affine_from_3pts(corners: np.ndarray, offset_corners: np.ndarray) -> np.ndarray:
-    """计算 2x3 仿射矩阵。
-
-    优先使用 OpenCV；若环境无 cv2，则回退到 numpy 线性求解，保持工程可运行性。
-    """
-    if cv2 is not None:
-        return cv2.getAffineTransform(corners, offset_corners)
-    a = np.concatenate([corners, np.ones((3, 1), dtype=corners.dtype)], axis=1)  # [3,3]
-    x = np.linalg.solve(a, offset_corners[:, 0])
-    y = np.linalg.solve(a, offset_corners[:, 1])
-    return np.stack([x, y], axis=0)
-
 
 class RPCModelParameterTorch:
     def __init__(self, data=torch.zeros(170, dtype=torch.double)):
@@ -271,14 +253,11 @@ class RPCModelParameterTorch:
         self.Inverse_Adjust()
 
     def Calculate_Adjust(self):
-        corners = np.array([[0., 0.], [100., 0.], [0., 100.]], dtype=np.float32)  # line samp
-        offset_line = self.raw_adjust_params[0] + self.raw_adjust_params[1] * corners[:, 1] + self.raw_adjust_params[2] * corners[:, 0]
-        offset_samp = self.raw_adjust_params[3] + self.raw_adjust_params[4] * corners[:, 1] + self.raw_adjust_params[5] * corners[:, 0]
-
-        offset_corners = corners - np.stack([offset_line, offset_samp], axis=1)
-
-        af_trans = _affine_from_3pts(corners, offset_corners)
-        self.Update_Adjust(torch.from_numpy(af_trans))
+        # The file defines (line, sample) offsets as linear polynomials in
+        # sample and line. Subtract them directly, in the RPC's float64 gauge.
+        a, b, c, d, e, f = self.raw_adjust_params
+        matrix = torch.tensor(((1-c, -b, -a), (-f, 1-e, -d)), dtype=torch.double)
+        self.Update_Adjust(matrix)
 
     def Merge_Adjust(self):
         identity_adjust = torch.tensor([

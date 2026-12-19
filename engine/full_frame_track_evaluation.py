@@ -1,0 +1,223 @@
+"""Evaluate fixed truth tracks against the original and corrected full-frame RPCs."""
+
+from collections import Counter
+import csv
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from dataset.enu_full_frame import read_views
+from dataset.io import read_image_tif
+from dataset.phase1_dataset import cached_rpc
+from geometry.full_frame_tracks import build_tracks, triangulate_tracks
+from scripts.phase1_match import atomic_json
+
+
+def add_track_arguments(parser):
+    parser.add_argument("--track-count", type=int, default=300, help="Target number of spatially distributed truth tracks (>100)")
+    parser.add_argument("--track-min-views", type=int, default=3, help="Minimum visible cameras per truth track")
+    parser.add_argument("--track-height-tolerance", type=float, default=3., help="DSM visibility tolerance in metres")
+    parser.add_argument("--track-surface-relief", type=float, default=6., help="Maximum local DSM relief in metres")
+    parser.add_argument("--track-arrow-scale", type=float, default=10., help="Additional magnified residual arrows (true scale is always saved)")
+    parser.add_argument("--track-truth-root", type=Path, help="Prepared reference images/heights and independent clean RPCs")
+
+
+def validate_track_arguments(parser, args):
+    if (args.track_count <= 100 or args.track_min_views < 2
+            or not all(math.isfinite(x) and x > 0 for x in (args.track_height_tolerance, args.track_surface_relief))
+            or not math.isfinite(args.track_arrow_scale) or args.track_arrow_scale < 1):
+        parser.error("track count must exceed 100, minimum views >= 2, positive tolerances and arrow scale >= 1")
+
+
+def error_stats(values):
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values)]
+    result = dict(count=int(len(values)), mean_px=None, median_px=None, rmse_px=None,
+                  p90_px=None, p95_px=None, max_px=None)
+    if len(values):
+        result.update(mean_px=float(values.mean()), median_px=float(np.median(values)),
+                      rmse_px=float(np.sqrt(np.square(values).mean())), p90_px=float(np.quantile(values, .9)),
+                      p95_px=float(np.quantile(values, .95)), max_px=float(values.max()))
+    return result
+
+
+def _csv(path, fields, rows):
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: (None if isinstance(value, (float, np.floating)) and not math.isfinite(value) else value)
+                             for key, value in row.items()})
+
+
+def _flat_stats(before, after):
+    return {f"{name}_{key}": value for name, errors in (("before", before), ("after", after))
+            for key, value in error_stats(errors).items()}
+
+
+def pooled_track_statistics(scene_outputs):
+    """Pool actual paired observation errors across scenes, including quantiles."""
+    before, after = [], []
+    for output in scene_outputs:
+        with (Path(output) / "observations.csv").open(newline="", encoding="utf-8") as file:
+            for row in csv.DictReader(file):
+                if row["paired"] == "True":
+                    before.append(float(row["before_error_px"]))
+                    after.append(float(row["after_error_px"]))
+    return {"paired_observations": len(before), "overall": {"before": error_stats(before), "after": error_stats(after)}}
+
+
+def _arrows(rgb, truth, projected, track_ids, path, scale):
+    image = rgb.copy()
+    factor = 16
+
+    def pixel(rc):
+        return tuple(np.rint(np.clip(rc[::-1] * factor, -1e8, 1e8)).astype(int))
+
+    for track_id, point, estimate in zip(track_ids, truth, projected, strict=True):
+        start = pixel(point)
+        if np.isfinite(estimate).all():
+            error = float(np.linalg.norm(estimate-point))
+            end = pixel(point + scale*(estimate-point))
+            color = (60, 235, 90) if error <= 1 else (255, 180, 25) if error <= 3 else (255, 55, 75)
+            cv2.arrowedLine(image, start, end, color, 2, cv2.LINE_AA, 4, .22)
+            caption = f"{track_id}:{error:.1f}"
+        else:
+            color, caption = (255, 55, 75), f"{track_id}:NA"
+        cv2.circle(image, start, 2*factor, (255, 255, 255), 1, cv2.LINE_AA, 4)
+        if scale > 1:
+            pos = tuple(np.rint(point[::-1] + (4, -4)).astype(int))
+            cv2.putText(image, caption, pos, cv2.FONT_HERSHEY_SIMPLEX, .35, (0, 0, 0), 2, cv2.LINE_AA)
+            cv2.putText(image, caption, pos, cv2.FONT_HERSHEY_SIMPLEX, .35, color, 1, cv2.LINE_AA)
+    Image.fromarray(image).save(path)
+
+
+def evaluate_calibration_tracks(views, frame, corrections, output, args):
+    """Build fixed truth correspondences, intersect, and publish per-observation results."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    views = dict(sorted(views.items()))
+    truth_views = views
+    if args.track_truth_root is not None:
+        rpc_dir = output / "truth_rpcs"
+        rpc_dir.mkdir(exist_ok=True)
+        truth_views = read_views(args.track_truth_root, args.scene_id, rpc_dir)
+        if truth_views.keys() != views.keys() or any(truth_views[i].full_hw != views[i].full_hw for i in views):
+            raise ValueError("truth RPC dataset must contain the same view IDs and pixel grids")
+    original = {i: cached_rpc(v.rpc_path) for i, v in views.items()}
+    truth_rpc = {i: cached_rpc(v.rpc_path) for i, v in truth_views.items()}
+    same_rpc = all(Path(views[i].rpc_path).read_bytes() == Path(truth_views[i].rpc_path).read_bytes() for i in views)
+    identity = {i: np.eye(3) for i in views}
+    corrected = {i: np.asarray(corrections.get(i, identity[i]), dtype=float) for i in views}
+    for i, matrix in corrected.items():
+        if (matrix.shape != (3, 3) or not np.isfinite(matrix).all() or not np.allclose(matrix[2], (0., 0., 1.))
+                or abs(np.linalg.det(matrix[:2, :2])) < 1e-8):
+            raise ValueError(f"invalid applied affine for view {i}")
+    tracks = build_tracks(truth_views, truth_rpc, frame, args.track_count, args.track_min_views,
+                          args.track_height_tolerance, args.track_surface_relief)
+    print(f"[tracks] scene {args.scene_id}: {len(tracks.truth)}/{args.track_count} truth tracks", flush=True)
+    before = triangulate_tracks(tracks, original, frame, identity)
+    after = triangulate_tracks(tracks, original, frame, corrected)
+    observed, truth = tracks.visible.numpy(), tracks.pixels.numpy()
+    old, new = before.projected.numpy(), after.projected.numpy()
+    old_errors, new_errors = np.linalg.norm(old-truth, axis=-1), np.linalg.norm(new-truth, axis=-1)
+    paired = observed & np.isfinite(old_errors) & np.isfinite(new_errors)
+
+    observation_rows, track_rows, view_rows, matrix_rows = [], [], [], []
+    enu = {"truth": tracks.truth.numpy(), "before": before.points.numpy(), "after": after.points.numpy()}
+    geo = {name: frame.to_geodetic(points).numpy() for name, points in
+           (("truth", tracks.truth), ("before", before.points), ("after", after.points))}
+    for t in range(len(tracks.truth)):
+        row = dict(track_id=t, anchor_view=int(tracks.anchor[t]), observations=int(observed[t].sum()),
+                   paired_observations=int(paired[t].sum()), before_status=before.status[t], after_status=after.status[t],
+                   before_iterations=int(before.iterations[t]), after_iterations=int(after.iterations[t]),
+                   before_condition=float(before.conditioning[t]), after_condition=float(after.conditioning[t]))
+        for name in enu:
+            row.update({f"{name}_{key}": val for key, val in zip(("east_m", "north_m", "up_m"), enu[name][t])})
+            row.update({f"{name}_{key}": val for key, val in zip(("latitude_deg", "longitude_deg", "ellipsoid_m"), geo[name][t])})
+        row.update(_flat_stats(old_errors[t, paired[t]], new_errors[t, paired[t]]))
+        track_rows.append(row)
+        matrix = {"track_id": t}
+        for j, view_id in enumerate(tracks.view_ids):
+            matrix[f"view_{view_id}_before_px"] = old_errors[t, j]
+            matrix[f"view_{view_id}_after_px"] = new_errors[t, j]
+            if not observed[t, j]:
+                continue
+            record = dict(track_id=t, view_id=view_id, anchor_view=int(tracks.anchor[t]),
+                          truth_row=truth[t, j, 0], truth_col=truth[t, j, 1], paired=bool(paired[t, j]),
+                          before_status=before.status[t], after_status=after.status[t])
+            for name, prediction, errors in (("before", old, old_errors), ("after", new, new_errors)):
+                delta = prediction[t, j]-truth[t, j]
+                record.update({f"{name}_row": prediction[t, j, 0], f"{name}_col": prediction[t, j, 1],
+                               f"{name}_delta_row_px": delta[0], f"{name}_delta_col_px": delta[1],
+                               f"{name}_error_px": errors[t, j]})
+            observation_rows.append(record)
+        matrix_rows.append(matrix)
+    for j, view_id in enumerate(tracks.view_ids):
+        row = dict(view_id=view_id, observations=int(observed[:, j].sum()), paired_observations=int(paired[:, j].sum()),
+                   **_flat_stats(old_errors[paired[:, j], j], new_errors[paired[:, j], j]))
+        view_rows.append(row)
+        rgb = read_image_tif(views[view_id].image_path).permute(1, 2, 0).numpy()
+        rgb = np.clip(rgb*255+.5, 0, 255).astype(np.uint8)
+        selected = observed[:, j]
+        ids = np.flatnonzero(selected)
+        _arrows(rgb, truth[selected, j], new[selected, j], ids, output / f"view_{view_id}_corrected.png", 1.)
+        if args.track_arrow_scale > 1:
+            for name, points in (("before", old), ("corrected", new)):
+                _arrows(rgb, truth[selected, j], points[selected, j], ids,
+                        output / f"view_{view_id}_{name}_x{args.track_arrow_scale:g}.png", args.track_arrow_scale)
+
+    stats_fields = list(_flat_stats([], []))
+    _csv(output / "observations.csv", ["track_id", "view_id", "anchor_view", "truth_row", "truth_col", "paired",
+         "before_status", "after_status", *(f"{name}_{field}" for name in ("before", "after")
+         for field in ("row", "col", "delta_row_px", "delta_col_px", "error_px"))], observation_rows)
+    _csv(output / "tracks.csv", ["track_id", "anchor_view", "observations", "paired_observations", "before_status",
+         "after_status", "before_iterations", "after_iterations", "before_condition", "after_condition",
+         *(f"{name}_{field}" for name in ("truth", "before", "after") for field in
+           ("east_m", "north_m", "up_m", "latitude_deg", "longitude_deg", "ellipsoid_m")), *stats_fields], track_rows)
+    _csv(output / "views.csv", ["view_id", "observations", "paired_observations", *stats_fields], view_rows)
+    _csv(output / "track_view_errors_px.csv", ["track_id", *(f"view_{i}_{name}_px" for i in tracks.view_ids
+                                                             for name in ("before", "after"))], matrix_rows)
+
+    paired_tracks = int(paired.any(1).sum())
+    missing_views = [row["view_id"] for row in view_rows if not row["paired_observations"]]
+    status = "insufficient_tracks" if paired_tracks <= 100 else "incomplete_view_coverage" if missing_views else "complete"
+    summary = dict(status=status, scene_id=int(args.scene_id), requested_tracks=args.track_count,
+                   generated_tracks=len(tracks.truth), paired_tracks=paired_tracks, observations=int(observed.sum()),
+                   paired_observations=int(paired.sum()), views_without_paired_observations=missing_views,
+                   min_views=args.track_min_views, height_tolerance_m=args.track_height_tolerance,
+                   max_surface_relief_m=args.track_surface_relief, arrow_scale=args.track_arrow_scale,
+                   truth_rpc_same_as_input=same_rpc, enu_origin=frame.origin.tolist(),
+                   truth_rpc={str(i): v.rpc_path for i, v in truth_views.items()},
+                   input_rpc={str(i): v.rpc_path for i, v in views.items()},
+                   before_status=dict(Counter(before.status)), after_status=dict(Counter(after.status)),
+                   overall={"before": error_stats(old_errors[paired]), "after": error_stats(new_errors[paired])},
+                   views=view_rows)
+    atomic_json(output / "summary.json", summary)
+    lines = [f"# 场景 {args.scene_id} 全幅几何校正评估", "",
+             f"有效配对 tracks 为 {paired_tracks}/{len(tracks.truth)}，共享观测为 {paired.sum()}/{observed.sum()}。",
+             f"评估状态为 `{status}`。", "", "| 视图 | 共同观测数 | 校正前 MAE (px) | 校正后 MAE (px) | 校正后中位数 (px) | 箭头 |",
+             "|---|---:|---:|---:|---:|---|"]
+
+    def fmt(value):
+        return f"{value:.4f}" if value is not None else "—"
+
+    for row in view_rows:
+        i = row["view_id"]
+        lines.append(f"| {i} | {row['paired_observations']} | {fmt(row['before_mean_px'])} | {fmt(row['after_mean_px'])} | "
+                     f"{fmt(row['after_median_px'])} | [原尺度](view_{i}_corrected.png) |")
+    lines += ["", f"整体 MAE 从 {fmt(summary['overall']['before']['mean_px'])} px 变化到 "
+                    f"{fmt(summary['overall']['after']['mean_px'])} px。", "",
+              "[观测明细](observations.csv) · [每条 track](tracks.csv) · [每视图](views.csv) · [误差矩阵](track_view_errors_px.csv)",
+              "", "箭头从真值像点指向重投影像点，白圈为真值位置。绿色 ≤1 px，橙色 ≤3 px，红色 >3 px。"]
+    if args.track_arrow_scale > 1:
+        lines.append(f"文件名带 x{args.track_arrow_scale:g} 的图像将箭头位移放大相应倍数，标注 track 编号及原尺度误差。")
+    if same_rpc:
+        lines.append("本次真值像点由输入 RPC 构造，校正前误差理论上接近零。该结果衡量相对于输入 RPC 的一致性。")
+    (output / "report.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
+    print(f"[tracks] {status}, paired={paired_tracks}, MAE {fmt(summary['overall']['before']['mean_px'])} -> "
+          f"{fmt(summary['overall']['after']['mean_px'])} px", flush=True)
+    return summary
