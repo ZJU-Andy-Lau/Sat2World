@@ -16,6 +16,7 @@ from dataset.enu_epoch_dataset import _reference_origin
 from dataset.io import read_image_tif
 from dataset.phase1_dataset import UnusableCrop, cached_rpc
 from geometry.enu_rpc import ENUFrame
+from geometry.full_frame_affine import apply, grid
 from geometry.full_frame_tracks import ControlTracks, build_tracks, triangulate_tracks
 from scripts.phase1_match import atomic_json
 
@@ -169,6 +170,11 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args, *, trut
         if (matrix.shape != (3, 3) or not np.isfinite(matrix).all() or not np.allclose(matrix[2], (0., 0., 1.))
                 or abs(np.linalg.det(matrix[:2, :2])) < 1e-8):
             raise ValueError(f"invalid applied affine for view {i}")
+    shifts = {}
+    for i, matrix in corrected.items():
+        corners = grid(views[i].full_hw, 2)
+        shifts[i] = float(np.linalg.norm(apply(matrix, corners)-corners, axis=-1).max())
+    applied_views = [i for i, shift in shifts.items() if shift > 1e-6]
     if tracks is None:
         tracks = build_tracks(truth_views, truth_rpc, frame, args.track_count, args.track_min_views,
                               args.track_height_tolerance, args.track_surface_relief)
@@ -215,6 +221,7 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args, *, trut
         matrix_rows.append(matrix)
     for j, view_id in enumerate(tracks.view_ids):
         row = dict(view_id=view_id, observations=int(observed[:, j].sum()), paired_observations=int(paired[:, j].sum()),
+                   applied_max_shift_px=shifts[view_id],
                    **_flat_stats(old_errors[paired[:, j], j], new_errors[paired[:, j], j]))
         view_rows.append(row)
         rgb = read_image_tif(views[view_id].image_path).permute(1, 2, 0).numpy()
@@ -235,7 +242,7 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args, *, trut
          "after_status", "before_iterations", "after_iterations", "before_condition", "after_condition",
          *(f"{name}_{field}" for name in ("truth", "before", "after") for field in
            ("east_m", "north_m", "up_m", "latitude_deg", "longitude_deg", "ellipsoid_m")), *stats_fields], track_rows)
-    _csv(output / "views.csv", ["view_id", "observations", "paired_observations", *stats_fields], view_rows)
+    _csv(output / "views.csv", ["view_id", "observations", "paired_observations", "applied_max_shift_px", *stats_fields], view_rows)
     _csv(output / "track_view_errors_px.csv", ["track_id", *(f"view_{i}_{name}_px" for i in tracks.view_ids
                                                              for name in ("before", "after"))], matrix_rows)
 
@@ -248,6 +255,8 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args, *, trut
                    min_views=args.track_min_views, height_tolerance_m=args.track_height_tolerance,
                    max_surface_relief_m=args.track_surface_relief, arrow_scale=args.track_arrow_scale,
                    truth_rpc_same_as_input=same_rpc, enu_origin=frame.origin.tolist(),
+                   applied_correction_views=applied_views,
+                   correction_status="applied" if applied_views else "identity_only",
                    truth_rpc={str(i): v.rpc_path for i, v in truth_views.items()},
                    input_rpc={str(i): v.rpc_path for i, v in views.items()},
                    before_status=dict(Counter(before.status)), after_status=dict(Counter(after.status)),
@@ -256,15 +265,16 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args, *, trut
     atomic_json(output / "summary.json", summary)
     lines = [f"# 场景 {args.scene_id} 全幅几何校正评估", "",
              f"有效配对 tracks 为 {paired_tracks}/{len(tracks.truth)}，共享观测为 {paired.sum()}/{observed.sum()}。",
-             f"评估状态为 `{status}`。", "", "| 视图 | 共同观测数 | 校正前 MAE (px) | 校正后 MAE (px) | 校正后中位数 (px) | 箭头 |",
-             "|---|---:|---:|---:|---:|---|"]
+             f"评估状态为 `{status}`。实际应用非单位校正的视图为 {len(applied_views)}/{len(views)}。", "",
+             "| 视图 | 共同观测数 | 应用校正最大位移 (px) | 校正前 MAE (px) | 校正后 MAE (px) | 校正后中位数 (px) | 箭头 |",
+             "|---|---:|---:|---:|---:|---:|---|"]
 
     def fmt(value):
         return f"{value:.4f}" if value is not None else "—"
 
     for row in view_rows:
         i = row["view_id"]
-        lines.append(f"| {i} | {row['paired_observations']} | {fmt(row['before_mean_px'])} | {fmt(row['after_mean_px'])} | "
+        lines.append(f"| {i} | {row['paired_observations']} | {fmt(row['applied_max_shift_px'])} | {fmt(row['before_mean_px'])} | {fmt(row['after_mean_px'])} | "
                      f"{fmt(row['after_median_px'])} | [原尺度](view_{i}_corrected.png) |")
     lines += ["", f"整体 MAE 从 {fmt(summary['overall']['before']['mean_px'])} px 变化到 "
                     f"{fmt(summary['overall']['after']['mean_px'])} px。", "",
@@ -274,6 +284,8 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args, *, trut
         lines.append(f"文件名带 x{args.track_arrow_scale:g} 的图像将箭头位移放大相应倍数，标注 track 编号及原尺度误差。")
     if same_rpc:
         lines.append("本次真值像点由输入 RPC 构造，校正前误差理论上接近零。该结果衡量相对于输入 RPC 的一致性。")
+    if not applied_views:
+        lines.append("本次所有视图均保留输入投影，校正前后统计应相同。请查看 calibration.json 中的选择结果及回退原因。")
     (output / "report.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
     print(f"[tracks] {status}, paired={paired_tracks}, MAE {fmt(summary['overall']['before']['mean_px'])} -> "
           f"{fmt(summary['overall']['after']['mean_px'])} px", flush=True)

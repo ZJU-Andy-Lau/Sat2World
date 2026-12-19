@@ -112,8 +112,11 @@ def calibrate(views, ref, observations, rpcs, mode):
                 if ok and check["median"] < best-.05:
                     best = check["median"]
                     chosen[i], info["selected"] = matrix, method
-        if mode == "auto" and i not in baseline:
-            info["reason"] = "insufficient_evidence"
+        if info["selected"] == "identity":
+            if mode == "auto":
+                info["reason"] = "insufficient_evidence" if i not in baseline else "optical_check_rejected"
+            else:
+                info["reason"] = "estimate_only" if mode == "estimate" else "identity_requested"
     if mode == "auto" and any(row["selected"] != "identity" for row in rows.values()):
         joint = residuals(triples, rpcs, ref, chosen)
         accept = True
@@ -127,9 +130,13 @@ def calibrate(views, ref, observations, rpcs, mode):
         if not accept:
             chosen = identity.copy()
             for row in rows.values():
+                if row["selected"] != "identity":
+                    row.update(verified_candidate=row["selected"], reason="joint_check_rejected")
                 row.update(selected="identity", joint_rejected=True)
     for i, row in rows.items():
         pts = grid(views[i].full_hw, 9)
+        displacement = apply(chosen[i], pts)-pts
         row.update(applied=chosen[i].tolist(), inverse=np.linalg.inv(chosen[i]).tolist(),
-                   displacement_rc=(apply(chosen[i], pts)-pts).reshape(9, 9, 2).tolist())
+                   displacement_rc=displacement.reshape(9, 9, 2).tolist(),
+                   applied_max_shift_px=float(np.linalg.norm(displacement, axis=-1).max()))
     return chosen, rows

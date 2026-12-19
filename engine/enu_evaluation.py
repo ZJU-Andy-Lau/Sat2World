@@ -10,6 +10,7 @@ import torch
 from dataset.enu_dataset import _variant
 from dataset.enu_epoch_dataset import EpochENUSampler
 from dataset.phase1_dataset import UnusableCrop
+from engine.height_visualization import height_image, height_range
 from geometry.enu_bundle import affine_control_grid, affine_displacements
 from scripts.phase1_match import save_example
 
@@ -191,8 +192,8 @@ def save_geometry(directory, sample, artifact, surface, examples):
     point_valid = surface["valid"].cpu() & points.isfinite().all(-1)
     valid = truth_mask & up_valid
     error = up - truth[..., 2]
-    scale = truth[..., 2][truth_mask]
-    lo, hi = scale.quantile(torch.tensor([.02, .98])).tolist() if len(scale) else (0., 1.)
+    limits = height_range(up, up_valid)
+    scale_label = f"[{limits[0]:.1f}, {limits[1]:.1f}] m" if limits is not None else "no valid prediction"
     error_hi = max(1., float(error[valid].abs().quantile(.95))) if bool(valid.any()) else 1.
     np.savez_compressed(directory / "geometry.npz", up_m=up.numpy(), points_enu_m=points.numpy(),
                         up_valid=up_valid.numpy(), point_valid=point_valid.numpy(), truth_enu_m=truth.numpy(),
@@ -200,9 +201,13 @@ def save_geometry(directory, sample, artifact, surface, examples):
                         affine_prediction=matrices.numpy(), affine_truth=target.numpy())
     side = images.shape[-1]
     for i, view_id in enumerate(ids):
+        predicted = height_image(up[i], up_valid[i], limits)
+        ground_truth = height_image(truth[i, ..., 2], truth_mask[i], limits)
+        predicted.save(directory / f"height_pred_view_{view_id}.png")
+        ground_truth.save(directory / f"height_truth_view_{view_id}.png")
         save_grid(directory / f"height_view_{view_id}.png", [
             ("Source RGB", rgb_image(images[i])),
-            (f"Predicted Up [{lo:.1f}, {hi:.1f}] m", elevation_image(up[i], up_valid[i], lo, hi, side)),
-            (f"DSM Up [{lo:.1f}, {hi:.1f}] m", elevation_image(truth[i, ..., 2], truth_mask[i], lo, hi, side)),
+            (f"Predicted Up {scale_label}", predicted.resize((side, side))),
+            (f"DSM Up {scale_label}", ground_truth.resize((side, side))),
             (f"Abs. error [0, {error_hi:.1f}] m", elevation_image(error[i].abs(), valid[i], 0., error_hi, side)),
         ])

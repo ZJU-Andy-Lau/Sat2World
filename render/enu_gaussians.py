@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import fcntl
 from functools import cache
+import locale
 import math
 from pathlib import Path
 
@@ -197,6 +198,18 @@ def prepare_gsplat_cuda():
     # gsplat 1.5.3 may delete its build directory and PyTorch's own lock.
     with (build_dir.parent / ".sat2world-gsplat-cuda.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # PyTorch's JIT versioner reads CUDA sources with the process's default
+        # text encoding. gsplat contains UTF-8 source comments, including when
+        # a compiled extension already exists in the cache.
+        if locale.getpreferredencoding(False).lower() != "utf-8":
+            for name in ("C.UTF-8", "C.utf8", "en_US.UTF-8"):
+                try:
+                    locale.setlocale(locale.LC_CTYPE, name)
+                    break
+                except locale.Error:
+                    continue
+            else:
+                raise RuntimeError("gsplat JIT needs a UTF-8 text encoding. Restart Python with PYTHONUTF8=1.")
         from gsplat.cuda._backend import _C
 
         if _C is None:

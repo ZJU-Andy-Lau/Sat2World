@@ -128,6 +128,8 @@ def test_report_uses_one_shared_track_set_and_exports_every_view(scene, tmp_path
     assert not result["truth_rpc_same_as_input"]
     assert result["overall"]["before"]["mean_px"] > 1.
     assert result["overall"]["after"]["mean_px"] < 1e-4
+    assert result["correction_status"] == "applied"
+    assert result["applied_correction_views"]
     with (output / "observations.csv").open() as file:
         rows = list(csv.DictReader(file))
     assert len(rows) == result["paired_observations"] == result["observations"]
@@ -149,6 +151,11 @@ def test_report_uses_one_shared_track_set_and_exports_every_view(scene, tmp_path
     pooled = pooled_track_statistics([output, output])
     assert pooled["paired_observations"] == 2*result["paired_observations"]
     assert pooled["overall"]["before"]["median_px"] == result["overall"]["before"]["median_px"]
+    identity = {i: np.eye(3) for i in views}
+    unchanged = evaluate_calibration_tracks(views, frame, identity, tmp_path/"identity", args)
+    assert unchanged["correction_status"] == "identity_only"
+    assert unchanged["applied_correction_views"] == []
+    assert unchanged["overall"]["before"] == unchanged["overall"]["after"]
 
 
 def test_truth_tracks_are_saved_before_noise_and_reused(scene, tmp_path, monkeypatch):

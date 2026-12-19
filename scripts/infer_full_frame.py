@@ -45,7 +45,8 @@ def parse_args():
     p.add_argument("--groups-per-window", type=int, default=2)
     p.add_argument("--max-supplements", type=int, default=32)
     p.add_argument("--batch-size", type=int, default=2)
-    p.add_argument("--correction", choices=["auto", "identity", "estimate", "translation", "center", "grid", "hybrid"], default="auto")
+    p.add_argument("--correction", choices=["auto", "verified", "identity", "estimate", "translation", "center", "grid", "hybrid"],
+                   default="auto", help="auto uses neural hybrid fitting for evaluation, and optical verification for deployment")
     p.add_argument("--render-tile", type=int, default=512)
     p.add_argument("--low-side", type=int, default=1024)
     p.add_argument("--dsm-resolution", type=float, default=.5)
@@ -74,6 +75,11 @@ def parse_args():
         p.error("--rpc-perturb-px needs one nonnegative magnitude or a nonnegative ordered range")
     if a.rpc_perturb_px[1] > 0 and a.track_truth_root is not None:
         p.error("integrated RPC perturbation expects clean --input RPCs; use --rpc-perturb-px 0 for an external truth root")
+    a.correction_requested = a.correction
+    if a.correction == "auto" and a.evaluate:
+        a.correction = "hybrid"
+    elif a.correction == "verified":
+        a.correction = "auto"
     return a
 
 
@@ -243,6 +249,12 @@ def main():
             state["immutable"]["omega_commit"] != provenance["omega_commit"]):
         raise ValueError("checkpoint and Omega differ")
     checkpoint_step = state.get("progress", {}).get("step")
+    if kind == "gaussians" and not args.encode_only:
+        from render.enu_gaussians import prepare_gsplat_cuda
+
+        print("[startup] Preparing gsplat CUDA extension", flush=True)
+        prepare_gsplat_cuda()
+        print("[startup] gsplat CUDA extension ready", flush=True)
     print(f"[model] loading {kind}, checkpoint update={checkpoint_step}, precision={precision}", flush=True)
     model = load_model(args, state, kind, weights, device)
     del state, weights

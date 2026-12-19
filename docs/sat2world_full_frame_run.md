@@ -4,7 +4,7 @@
 
 ## 1. 推理
 
-在仓库根目录运行。环境沿用 geo，另需 pyproj 3.x，阶段四需要 gsplat。只使用来自可信来源的权重和推理缓存。
+在仓库根目录运行。环境沿用 geo，另需 pyproj 3.x，阶段四需要 gsplat。首次运行阶段四将提前初始化 CUDA 扩展，兼容默认 ASCII 编码的 Linux 容器。也可在启动时设置 `PYTHONUTF8=1`，避免 PyTorch JIT 读取含 UTF-8 字符的 CUDA 源码时出现 UnicodeDecodeError。只使用来自可信来源的权重和推理缓存。
 
 ### 从原始 JAX 全幅 RGB/XYZ 整理并批量测试
 
@@ -26,7 +26,7 @@ CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=2 python -m scripts.infer_full_frame \
   --checkpoint ./weights/stage3_enu_ray_relative_normal_finetune_100ep/last.pt \
   --omega-weights ./weights/vggt_omega_1b_512.pt \
   --height-mode reference-p20 --evaluate --rpc-perturb-px 3 10 \
-  --precision auto --batch-size 1 --overlap 0.25 --correction auto \
+  --precision auto --batch-size 1 --overlap 0.25 --correction hybrid \
   --output ./work_dirs/jax_full_inference --resume
 ```
 
@@ -53,7 +53,7 @@ python -m scripts.infer_full_frame \
   --input data/test_total_frame_sat2world --scene-id 72 \
   --checkpoint work_dirs/stage4_4090_512_full_100ep/last.pt \
   --reference-view 3 --height-mode reference-p20 \
-  --correction auto --evaluate --rpc-perturb-px 0 --export-ply \
+  --correction hybrid --evaluate --rpc-perturb-px 0 --export-ply \
   --output work_dirs/scene72_eval
 ```
 
@@ -95,13 +95,16 @@ D 的角点总位移不超过 10 px，逆矩阵受模型输出范围约束，本
 
 - run.json 记录场景 ENU 原点、整景 RPC 拟合误差、布窗方案和缓存签名。coverage_i.png 为布窗计数，最终覆盖以 geometry/view_i/support.tif 为准。windows.jsonl 记录每组的来源、局部校正及排除原因。
 - calibration.json 记录原 RPC 引用、候选矩阵、最终 applied、inverse、9×9 位移场。像方正向顺序为原 RPC 投影后左乘 applied。单位阵模式 identity 和只估计不应用的 estimate 都保留原相机。translation 只求平移，center、grid、hybrid 分别使用中心点、5×5 网格、中心加权网格。重复位置权重归一，Huber 迭代估计。独立位置不足 6、跨度或象限不足、条件数过大时降级为平移。
-- auto 用独立 SIFT 三视轨迹，两视交会后预测剩余一视。至少 24 条有效观测、覆盖 4 个空间格，中位数至少改善 0.2 px 且改善 10%，P90 恶化不超过 0.1 px，再做多相机联合复核。证据不足或联合复核失败会保留输入相机。此检查衡量相对一致性，公共绝对偏差需要独立基准。参考相机和留出相机始终保留输入投影。
+- `--evaluate` 时，`--correction auto` 默认直接应用模型的 hybrid 全幅拟合，以便评价模型自身预测能力，避免独立光学验收门槛将预测全部回退为单位阵。显式 `--correction hybrid` 等价。无 `--evaluate` 时的 auto 以及显式 `--correction verified` 使用独立 SIFT 三视轨迹，两视交会后预测剩余一视。至少 24 条有效观测、覆盖 4 个空间格，中位数至少改善 0.2 px 且改善 10%，P90 恶化不超过 0.1 px，再做多相机联合复核。证据不足或联合复核失败会保留输入相机。参考相机和留出相机始终保留输入投影。`calibration.json` 记录实际矩阵、最大应用位移和回退原因；报告列出有效校正视图数量，`identity_only` 表示没有实际应用非单位矩阵。旧有推理可用原扰动参数和 `--resume --correction hybrid` 复用模型窗口缓存，重新拟合并评估。
 - 统一校正回写到各自的窗坐标，复用解码的 Up 与 XY 偏移做一次反投影，经 ECEF 转至场景 ENU。融合以窗内权重最大的有效点作锚，偏差大于等于 2 m 的点权重为零。跨视支持要求往返误差不超过 3 px、空间距离不超过 2 m。潜在遮挡单独处理。高斯按同源像素去重，旋转四元数，按局部视图密度补偿光学厚度。
 - geometry/view_i 下有椭球高、场景 ENU 点图和支持栅格。support.tif 六个波段为有效标记、融合贡献数、跨视支持数、冲突数、相对锚点的加权 RMS 距离及自身回投误差。geometry 下有场景 ENU 彩色点云和 UTM DSM，DSM 取有跨视支持且支持票不低于冲突票的点中各网格最高高程，同时输出计数。高程单位均为米，未覆盖区域为 NoData。
+- 全场景使用有效预测高程的最小值和最大值构建深蓝、青色、绿色、黄色的统一色阶，记录为 `geometry.json` 中的 `scene.height_color_range_m`。`geometry/view_i/height.png` 为预测图，评估时额外生成 `height_truth.png`，二者使用相同色阶，超出范围的真值映射至端点，无效像素为黑色。`geometry/dsm.png` 也采用此色阶。
 - gaussians/view_i.npz 保存 14 列属性和源像素，定义见 format.json。renders 下包括每个原生卫星视角、相对水平面 20° 和 45° 各四个方向及一个俯视图。每张图同时输出 alpha、场景 Up 和排序深度。卫星深度为全局最高 Up 加 1 再减当前 Up，针孔深度为相机 z。只在真实目标图的有效像素上计算渲染指标，未覆盖区域计入误差。
 - report.md 供浏览，summary.json、geometry.json 和 calibration.json 供数值分析。XY 与 XYZ 真值由原始 RPC 和 height 反算，无法独立检验原 RPC 的绝对定位精度。
 
 ### 几何校正的多视 tracks 评估
+
+更新后的阶段四真实数据验收在 ASCII 模式（`LC_ALL=C PYTHONCOERCECLOCALE=0 PYTHONUTF8=0`）下完成，包含五视 2048×2048 原图、32 组窗口、150 条真值 tracks 和 692 个共同有效像点。注入 3–6 px 扰动后，旧光学验收方法因逐视拒绝及联合复核回退而保留全部输入 RPC，平均误差维持 3.2284 px。直接使用同一模型窗口的 hybrid 拟合时，对四个非参考视图应用校正，平均重投影误差降至 1.5829 px。预测与真值高度图共同使用 −22.973 至 −2.631 m 色阶，五张卫星和九张虚拟视图均成功渲染。该单景实验验证了流程的正确性，模型的全测试集精度仍应独立统计。
 
 输入测试数据的 RPC 为真值 RPC。`--evaluate` 默认先在干净 RPC 和 height 上生成并保存固定真值 tracks，随后独立扰动全部视图的 RPC，最后把扰动相机用于布窗、局部 RPC 拟合、raymap、模型预测和整景校正。影像、height 和输入 RPC 文件均保持原样。评估使用 CPU 双精度进行校正前后前方交会，真值 tracks 不参与模型推理和校正候选选择。
 

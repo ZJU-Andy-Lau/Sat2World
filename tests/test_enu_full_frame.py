@@ -148,6 +148,68 @@ def test_auto_without_evidence_keeps_identity(monkeypatch):
     assert report[0]["reason"] == "reference"
 
 
+def test_evaluation_auto_applies_neural_prediction_without_optical_gate(monkeypatch):
+    from geometry import enu_scene_calibration as calibration
+    from scripts.infer_full_frame import parse_args
+    import sys
+
+    base = ["infer", "--input", "data", "--scene-id", "1", "--output", "out",
+            "--checkpoint", "model.pt", "--height-m", "0"]
+    for extra, expected in (([], "auto"), (["--evaluate", "--correction", "auto"], "hybrid"),
+                            (["--evaluate", "--correction", "verified"], "auto"),
+                            (["--evaluate", "--correction", "identity"], "identity")):
+        monkeypatch.setattr(sys, "argv", base+extra)
+        assert parse_args().correction == expected
+    monkeypatch.setattr(calibration, "tracks", lambda *a: pytest.fail("evaluation must use the neural prediction"))
+    views = {i: SimpleNamespace(full_hw=(1024, 2048), rpc_path="test") for i in range(3)}
+    shift = np.eye(3)
+    shift[:2, 2] = [5., -3.]
+    chosen, report = calibration.calibrate(views, 0, {0: [], 1: [((0, 0), shift)], 2: []}, {}, "hybrid")
+    np.testing.assert_allclose(chosen[1], shift)
+    np.testing.assert_array_equal(chosen[0], np.eye(3))
+    np.testing.assert_array_equal(chosen[2], np.eye(3))
+    assert report[1]["applied_max_shift_px"] == pytest.approx(np.hypot(5., 3.))
+    assert report[2]["reason"] == "no_windows"
+
+
+def test_full_frame_elevation_uses_shared_prediction_range(tmp_path, monkeypatch):
+    from PIL import Image
+    from engine import enu_full_frame as full
+    from engine.height_visualization import height_image, height_range
+
+    frame = SimpleNamespace(origin=torch.tensor([30., -81., 0.]),
+                            to_geodetic=lambda xyz: torch.stack((xyz[:, 0]+30, xyz[:, 1]-81, xyz[:, 2]), -1))
+    monkeypatch.setattr(full, "read_image_tif", lambda _: torch.zeros((3, 12, 15)))
+    monkeypatch.setattr(full, "truth_metrics", lambda *a: {})
+    views, work = {}, {}
+    truth = np.tile(np.array([[0., 5., 10.], [np.nan, 20., -5.]], dtype=np.float32), (6, 5))
+    for i, values in enumerate(([[0., 2., 5.], [0., 4., 3.]], [[5., 7., 10.], [2., 8., 9.]])):
+        path = tmp_path/f"truth_{i}.tif"
+        full.write_map(path, truth)
+        views[i] = SimpleNamespace(height_path=path, image_path="rgb")
+        xyz = np.zeros((12, 15, 3), np.float32)
+        xyz[..., 2] = np.tile(values, (6, 5))
+        valid = np.ones((12, 15), bool)
+        valid[1::2, ::3] = False
+        empty = np.zeros((12, 15), np.float32)
+        work[i] = dict(xyz=xyz, valid=valid, hits=empty, conflicts=empty, count=empty,
+                       reprojection=empty, spread=empty)
+    _, scene = full.export_geometry(tmp_path, work, views, frame, SimpleNamespace(evaluate=True), "cpu")
+    assert scene["height_color_range_m"] == (0., 10.)
+    directory = tmp_path/"geometry"
+    pred = [np.array(Image.open(directory/f"view_{i}"/"height.png")) for i in views]
+    gt = [np.array(Image.open(directory/f"view_{i}"/"height_truth.png")) for i in views]
+    np.testing.assert_array_equal(gt[0], gt[1])
+    np.testing.assert_array_equal(pred[0][0, 0], gt[0][0, 0])
+    np.testing.assert_array_equal(pred[0][0, 2], pred[1][0, 0])
+    np.testing.assert_array_equal(pred[1][0, 2], gt[0][1, 1])
+    np.testing.assert_array_equal(gt[0][1, 0], [0, 0, 0])
+    np.testing.assert_array_equal(gt[0][0, 0], [8, 25, 100])
+    np.testing.assert_array_equal(gt[0][0, 2], [255, 236, 45])
+    assert height_range(np.array([np.nan]), [True]) is None
+    assert np.array(height_image(np.full((2, 2), 5.), np.ones((2, 2)), (5., 5.))).any()
+
+
 def test_duplicate_and_outlier_influence():
     observations = [(o, np.eye(3)) for o in grid((1537, 1537), 5).tolist()]
     bad = np.eye(3)

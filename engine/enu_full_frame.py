@@ -9,6 +9,7 @@ import rasterio
 import torch
 
 from dataset.io import read_height_tif, read_image_tif
+from engine.height_visualization import height_image, height_range
 from geometry.enu_scene_calibration import calibrate
 from geometry.enu_mosaic import check_views, merge_windows
 from geometry.phase1_geometry import ecef, unproject
@@ -27,18 +28,6 @@ def write_map(path, image, **geo):
 
 def preview(path, arr):
     Image.fromarray(np.clip(np.nan_to_num(arr)*255+.5, 0, 255).astype(np.uint8)).save(path)
-
-
-def elevation(path, z):
-    import cv2
-    good = np.isfinite(z)
-    if not good.any():
-        return
-    lo, hi = np.quantile(z[good], [.02, .98])
-    color = cv2.applyColorMap((np.clip(np.nan_to_num((z-lo)/max(.01, hi-lo)), 0, 1)*255).astype("uint8"),
-                              cv2.COLORMAP_TURBO)
-    color[~good] = 0
-    Image.fromarray(color[:, :, ::-1]).save(path)
 
 
 def ply(path, points, rgb):
@@ -88,6 +77,7 @@ def export_geometry(out, work, views, frame, args, device, *, truth_views=None):
     epsg = (32600 if lat >= 0 else 32700) + min(60, int((lon+180)//6)+1)
     transformer = Transformer.from_crs(4326, epsg, always_xy=True)
     reports, cloud, colors, utm = {}, [], [], []
+    limits = None
     for i, v in work.items():
         good = v["valid"]
         print(f"[geometry] exporting view {i}", flush=True)
@@ -112,27 +102,40 @@ def export_geometry(out, work, views, frame, args, device, *, truth_views=None):
             overlap = good & (v["count"] > 1)
             if overlap.any():
                 info["overlap_deviation_m"] = float(v["spread"][overlap].mean())
-            if args.evaluate:
-                truth_view = (truth_views or views)[i]
-                gt, valid = read_height_tif(truth_view.height_path)
-                mask = good & valid[0].bool().numpy()
-                if mask.any():
-                    info.update(truth_metrics(truth_view, frame, xyz, mask, gt[0], device))
-                    error = height-gt[0].numpy()
-                    error[~mask] = np.nan
-                    info.update(height_mae_m=float(np.abs(error[mask]).mean()),
-                                height_rmse_m=float(np.sqrt(np.square(error[mask]).mean())),
-                                height_p95_m=float(np.quantile(np.abs(error[mask]), .95)), evaluated=int(mask.sum()))
-                    write_map(directory/"height_error_m.tif", error)
-                    preview(directory/"height_abs_error.png", np.abs(error)/5)
+        bounds = height_range(height, good)
+        if bounds is not None:
+            limits = bounds if limits is None else (min(limits[0], bounds[0]), max(limits[1], bounds[1]))
         write_map(directory/"height_ellipsoid_m.tif", height)
         write_map(directory/"points_enu.tif", np.where(good[..., None], xyz, np.nan))
         write_map(directory/"support.tif", np.stack([good, v["count"], v["hits"], v["conflicts"],
                                                      v["spread"], v["reprojection"]], -1))
-        elevation(directory/"height.png", height)
         preview(directory/"confirmed.png", v["hits"] > 0)
+    # All views share the same prediction-derived range. Read each exported
+    # height map in turn instead of retaining a second scene-sized raster set.
+    for i, v in work.items():
+        directory = root/f"view_{i}"
+        with rasterio.open(directory/"height_ellipsoid_m.tif") as src:
+            height = src.read(1)
+        good = np.isfinite(height)
+        height_image(height, good, limits).save(directory/"height.png")
+        if args.evaluate:
+            truth_view = (truth_views or views)[i]
+            gt, valid = read_height_tif(truth_view.height_path)
+            truth, truth_valid = gt[0].numpy(), valid[0].bool().numpy()
+            height_image(truth, truth_valid, limits).save(directory/"height_truth.png")
+            mask = good & truth_valid
+            if mask.any():
+                info = reports[i]
+                info.update(truth_metrics(truth_view, frame, v["xyz"], mask, gt[0], device))
+                error = height-truth
+                error[~mask] = np.nan
+                info.update(height_mae_m=float(np.abs(error[mask]).mean()),
+                            height_rmse_m=float(np.sqrt(np.square(error[mask]).mean())),
+                            height_p95_m=float(np.quantile(np.abs(error[mask]), .95)), evaluated=int(mask.sum()))
+                write_map(directory/"height_error_m.tif", error)
+                preview(directory/"height_abs_error.png", np.abs(error)/5)
     if not cloud or not sum(map(len, cloud)):
-        return reports, {"confirmed_points": 0}
+        return reports, {"confirmed_points": 0, "height_color_range_m": limits}
     points, color, coords = map(np.concatenate, (cloud, colors, utm))
     res = args.dsm_resolution
     x0 = np.floor(coords[:, 0].min()/res)*res
@@ -149,7 +152,7 @@ def export_geometry(out, work, views, frame, args, device, *, truth_views=None):
     geo = dict(crs=f"EPSG:{epsg}", transform=rasterio.transform.from_origin(x0, y0, res, res))
     write_map(root/"dsm_ellipsoid_m.tif", z, **geo)
     write_map(root/"dsm_count.tif", counts, **geo)
-    elevation(root/"dsm.png", z)
+    height_image(z, np.isfinite(z), limits).save(root/"dsm.png")
     # Keep distinct elevation layers at the same E,N. Average only within a small 3D voxel.
     voxels = np.floor((points-points.min(0))/max(.15, res*.6)).astype(np.int64)
     keys = np.ravel_multi_index(voxels.T, voxels.max(0)+1)
@@ -159,7 +162,8 @@ def export_geometry(out, work, views, frame, args, device, *, truth_views=None):
     def reduce(values):
         return np.stack([np.bincount(labels, weights=v)/n for v in values.T], axis=-1)
     ply(root/"cloud_enu.ply", reduce(points), reduce(color))
-    return reports, {"confirmed_points": len(points), "voxels": len(n), "epsg": epsg, "resolution_m": res}
+    return reports, {"confirmed_points": len(points), "voxels": len(n), "epsg": epsg, "resolution_m": res,
+                     "height_color_range_m": limits}
 
 
 def assemble_field(work, options, out, device):
@@ -242,10 +246,13 @@ def render_all(out, field, views, rpcs, corrections, args):
 def reconstruct(model, cfg, kind, device, precision, args, all_views, views, groups, observations,
                 frame, ref, rpcs, start, *, truth_views=None, truth_frame=None, truth_tracks=None, perturbation=None):
     out = args.output
-    print("[calibrate] fitting full-frame affines", flush=True)
+    print(f"[calibrate] fitting full-frame affines with {args.correction}", flush=True)
     corrections, calibration = calibrate(views, ref, observations, rpcs, args.correction)
     atomic_json(out/"calibration.json", calibration)
     print("[calibrate]", {i: v["selected"] for i, v in calibration.items()}, flush=True)
+    applied = [i for i, row in calibration.items() if row["applied_max_shift_px"] > 1e-6]
+    if not applied:
+        print("[calibrate] No non-identity correction applied; inspect calibration.json for reasons", flush=True)
     track_metrics = None
     if args.evaluate:
         from engine.full_frame_track_evaluation import evaluate_calibration_tracks
@@ -261,10 +268,14 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
     check_views(work, rpcs, corrections, device)
     reports, scene = export_geometry(out, work, views, frame, args, device, truth_views=truth_views)
     summary = dict(views=reports, scene=scene, groups=len(usable), failed=len(groups)-len(usable),
-                   min_iou=min(g["iou"] for g in usable), min_corrected_iou=min(g["corrected_iou"] for g in usable))
+                   min_iou=min(g["iou"] for g in usable), min_corrected_iou=min(g["corrected_iou"] for g in usable),
+                   calibration=dict(requested=getattr(args, "correction_requested", args.correction),
+                                    method=args.correction, applied_views=applied,
+                                    status="applied" if applied else "identity_only"))
     if track_metrics is not None:
         summary["calibration_tracks"] = {key: track_metrics[key] for key in
-                                         ("status", "generated_tracks", "paired_tracks", "paired_observations", "overall")}
+                                         ("status", "generated_tracks", "paired_tracks", "paired_observations", "overall",
+                                          "correction_status", "applied_correction_views")}
     if perturbation is not None:
         summary["rpc_perturbation"] = {key: perturbation[key] for key in ("bounds_px", "mode", "seed", "clean_reference")}
         summary["rpc_perturbation"]["reference_perturbation_px"] = perturbation["views"][str(ref)]["max_corner_displacement_px"]
@@ -283,13 +294,19 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
     atomic_json(out/"summary.json", summary)
     lines = [f"# 场景 {args.scene_id} 整景推理", "", f"参考视图为 {ref}，完成 {len(usable)}/{len(groups)} 组。",
              f"融合窗口最小 IoU 在校正前为 {summary['min_iou']:.4f}，校正后为 {summary['min_corrected_iou']:.4f}。",
-             f"高程先验为 {args.height_mode or args.height_dsm or args.height_m}。", "",
+             f"高程先验为 {args.height_mode or args.height_dsm or args.height_m}。",
+             f"实际校正方法为 {args.correction}，应用非单位校正的视图有 {len(applied)}/{len(views)} 张。",
+             "[逐视校正矩阵和回退原因](calibration.json)", "",
              "| 视图 | 校正 | 有效覆盖 | 多视确认覆盖 | 高程 MAE (m) | XY MAE (m) | XYZ MAE (m) | 高程图 |",
              "|---|---|---:|---:|---:|---:|---:|---|"]
     for i, v in reports.items():
         scores = " | ".join(f"{v[key]:.3f}" if key in v else "—" for key in ("height_mae_m", "xy_mae_m", "xyz_mae_m"))
+        truth_link = f" · [真值](geometry/view_{i}/height_truth.png)" if args.evaluate else ""
         lines.append(f"| {i} | {calibration[i]['selected']} | {v['coverage']:.2%} | {v['confirmed']:.2%} | "
-                     f"{scores} | [查看](geometry/view_{i}/height.png) |")
+                     f"{scores} | [预测](geometry/view_{i}/height.png){truth_link} |")
+    if scene["height_color_range_m"] is not None:
+        lo, hi = scene["height_color_range_m"]
+        lines += ["", f"全场景预测高程色阶范围为 {lo:.3f} 至 {hi:.3f} m，真值图使用同一色阶。"]
     if scene["confirmed_points"]:
         lines += ["", "[整景点云](geometry/cloud_enu.ply) · [DSM](geometry/dsm.png)"]
     if track_metrics is not None:
