@@ -149,3 +149,22 @@ def test_report_uses_one_shared_track_set_and_exports_every_view(scene, tmp_path
     pooled = pooled_track_statistics([output, output])
     assert pooled["paired_observations"] == 2*result["paired_observations"]
     assert pooled["overall"]["before"]["median_px"] == result["overall"]["before"]["median_px"]
+
+
+def test_truth_tracks_are_saved_before_noise_and_reused(scene, tmp_path, monkeypatch):
+    from engine import full_frame_track_evaluation as evaluation
+
+    _, truth_views, _, _, _, frame = scene
+    monkeypatch.setattr(evaluation, "_reference_origin", lambda *a: frame.origin)
+    args = SimpleNamespace(track_count=130, track_min_views=3, track_height_tolerance=3., track_surface_relief=6.)
+    out = tmp_path / "fixed"
+    original_frame, original = evaluation.prepare_truth_tracks(truth_views, out, args)
+    assert len(original.truth) == 130 and (out / "truth_tracks.npz").is_file()
+    monkeypatch.setattr(evaluation, "build_tracks", lambda *a: pytest.fail("fixed tracks must be reused"))
+    reused_frame, reused = evaluation.prepare_truth_tracks(truth_views, out, args)
+    torch.testing.assert_close(original_frame.origin, reused_frame.origin, atol=0, rtol=0)
+    torch.testing.assert_close(original.pixels, reused.pixels, equal_nan=True, atol=0, rtol=0)
+    torch.testing.assert_close(original.truth, reused.truth, atol=0, rtol=0)
+    args.track_count = 140
+    with pytest.raises(ValueError, match="settings"):
+        evaluation.prepare_truth_tracks(truth_views, out, args)

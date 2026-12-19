@@ -80,7 +80,7 @@ def truth_metrics(view, frame, xyz, mask, heights, device):
                 xyz_p95_m=float(diff.norm(dim=1).quantile(.95)))
 
 
-def export_geometry(out, work, views, frame, args, device):
+def export_geometry(out, work, views, frame, args, device, *, truth_views=None):
     from pyproj import Transformer
     root = out/"geometry"
     root.mkdir(exist_ok=True)
@@ -113,10 +113,11 @@ def export_geometry(out, work, views, frame, args, device):
             if overlap.any():
                 info["overlap_deviation_m"] = float(v["spread"][overlap].mean())
             if args.evaluate:
-                gt, valid = read_height_tif(views[i].height_path)
+                truth_view = (truth_views or views)[i]
+                gt, valid = read_height_tif(truth_view.height_path)
                 mask = good & valid[0].bool().numpy()
                 if mask.any():
-                    info.update(truth_metrics(views[i], frame, xyz, mask, gt[0], device))
+                    info.update(truth_metrics(truth_view, frame, xyz, mask, gt[0], device))
                     error = height-gt[0].numpy()
                     error[~mask] = np.nan
                     info.update(height_mae_m=float(np.abs(error[mask]).mean()),
@@ -239,7 +240,7 @@ def render_all(out, field, views, rpcs, corrections, args):
 
 
 def reconstruct(model, cfg, kind, device, precision, args, all_views, views, groups, observations,
-                frame, ref, rpcs, start):
+                frame, ref, rpcs, start, *, truth_views=None, truth_frame=None, truth_tracks=None, perturbation=None):
     out = args.output
     print("[calibrate] fitting full-frame affines", flush=True)
     corrections, calibration = calibrate(views, ref, observations, rpcs, args.correction)
@@ -249,7 +250,8 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
     if args.evaluate:
         from engine.full_frame_track_evaluation import evaluate_calibration_tracks
 
-        track_metrics = evaluate_calibration_tracks(all_views, frame, corrections, out/"calibration_tracks", args)
+        track_metrics = evaluate_calibration_tracks(all_views, truth_frame or frame, corrections, out/"calibration_tracks", args,
+                                                    truth_views=truth_views, tracks=truth_tracks)
     usable = [g for g in groups if "failure" not in g]
     work = merge_windows(model, cfg, kind == "gaussians", usable, views, corrections, frame, device, precision, out/"cache")
     (out/"windows.jsonl").write_text("".join(json.dumps(g)+"\n" for g in groups))
@@ -257,12 +259,15 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
     if not usable:
         raise ValueError("all groups failed corrected footprint checks, see windows.jsonl")
     check_views(work, rpcs, corrections, device)
-    reports, scene = export_geometry(out, work, views, frame, args, device)
+    reports, scene = export_geometry(out, work, views, frame, args, device, truth_views=truth_views)
     summary = dict(views=reports, scene=scene, groups=len(usable), failed=len(groups)-len(usable),
                    min_iou=min(g["iou"] for g in usable), min_corrected_iou=min(g["corrected_iou"] for g in usable))
     if track_metrics is not None:
         summary["calibration_tracks"] = {key: track_metrics[key] for key in
                                          ("status", "generated_tracks", "paired_tracks", "paired_observations", "overall")}
+    if perturbation is not None:
+        summary["rpc_perturbation"] = {key: perturbation[key] for key in ("bounds_px", "mode", "seed", "clean_reference")}
+        summary["rpc_perturbation"]["reference_perturbation_px"] = perturbation["views"][str(ref)]["max_corner_displacement_px"]
     atomic_json(out/"geometry.json", summary)
     if kind == "gaussians":
         field = assemble_field(work, cfg["stage4"], out, device)
@@ -290,6 +295,8 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
     if track_metrics is not None:
         lines += ["", "## 几何校正 tracks 评估", f"共同求解 tracks 数 {track_metrics['paired_tracks']}，状态 `{track_metrics['status']}`。",
                   "[重投影误差表格及原图箭头](calibration_tracks/report.md)"]
+    if perturbation is not None:
+        lines += ["", "[逐视 RPC 扰动矩阵和其真值逆变换](rpc_perturbation.json)"]
     for name, row in summary.get("renders", {}).items():
         label = "留出" if row.get("heldout") else "回渲染" if "psnr" in row else "合成视角"
         lines += ["", f"### {name} · {label}", f"覆盖率 {row['coverage']:.2%}"]

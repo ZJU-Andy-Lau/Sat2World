@@ -25,14 +25,14 @@ CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=2 python -m scripts.infer_full_frame \
   --input ./data/JAX_full_prepared --all-scenes \
   --checkpoint ./weights/stage3_enu_ray_relative_normal_finetune_100ep/last.pt \
   --omega-weights ./weights/vggt_omega_1b_512.pt \
-  --height-mode reference-p20 --evaluate \
+  --height-mode reference-p20 --evaluate --rpc-perturb-px 3 10 \
   --precision auto --batch-size 1 --overlap 0.25 --correction auto \
   --output ./work_dirs/jax_full_inference --resume
 ```
 
 传入含高斯头的阶段四 checkpoint 时自动进行整景高斯融合、原生卫星和低视角渲染。此时可附加 `--export-ply`，导出标准高斯 PLY。默认输出每视图的 Gaussian NPZ。V100 单卡使用 FP16，A100 和 RTX 4090 等支持 BF16 的卡使用 BF16。`--batch-size 1` 限制每次神经编码的窗口数。幅面和视图数量仍决定整景融合、投影的显存和主存需求。`--resume` 复用已完成的神经窗口预测并重新融合、评分。
 
-本测试中的 `reference-p20` 以参考图的局部真值高程分位数作为高程先验。已有独立高程基准时使用 `--height-m` 或 `--height-dsm` 替代。`--evaluate` 在整景输出后比较真值。全幅 XY/XYZ 指标沿用原 RPC 和椭球高反投影的口径，原始 XYZ 的局部 X/Y 坐标系保存在原文件中，转换清单可用于后续独立配准评估。
+本测试中的 `reference-p20` 以参考图的局部真值高程分位数作为高程先验。已有独立高程基准时使用 `--height-m` 或 `--height-dsm` 替代。`--evaluate` 默认以输入数据集的 RPC 为干净真值，先构建 tracks，再对输入相机加扰动。全幅 XY/XYZ 真值从干净 RPC 和椭球高反投影得到，原始 XYZ 的局部 X/Y 坐标系保存在原文件中，转换清单可用于后续独立配准评估。
 
 ### 单场景推理
 
@@ -53,7 +53,7 @@ python -m scripts.infer_full_frame \
   --input data/test_total_frame_sat2world --scene-id 72 \
   --checkpoint work_dirs/stage4_4090_512_full_100ep/last.pt \
   --reference-view 3 --height-mode reference-p20 \
-  --correction auto --evaluate --export-ply \
+  --correction auto --evaluate --rpc-perturb-px 0 --export-ply \
   --output work_dirs/scene72_eval
 ```
 
@@ -61,7 +61,7 @@ python -m scripts.infer_full_frame \
 - `--height-m`、`--height-dsm`、`--height-mode reference-p20` 三选一。DSM 必须有坐标系，第一波段为椭球高米值，按窗内 17×17 采样的 P20 细化两次。reference-p20 从转换后参考图的 height 真值模拟外部先验，不能当作无真值部署。另加 `--evaluate` 才使用各源图的 height 真值评分。
 - 传入阶段三权重时仅生成几何，省去 `--export-ply`。阶段四自动输出整景高斯分片和渲染，`--export-ply` 额外生成标准 3DGS PLY。冻结 Ω 权重默认位于 weights/vggt_omega_1b_512.pt，程序核对其 SHA256 和 Ω 版本。
 - 不给 `--reference-view` 时按合格位置比例、可用视图数、最低 IoU 选固定参考。默认 `--overlap 0.25`，边缘锚定，窗口均匀分布。`--source-views 4` 是每组上限，允许降到三视。默认每位置最多两种互补组合，最多 32 组补窗。用 `--groups-per-window`、`--max-supplements` 控制。输入和回写后的地面足迹均须满足 checkpoint 的 IoU 门槛。
-- `--holdout 0` 从布窗、估计和融合前排除 view_0。其原始 RPC 用于渲染，RGB 只作渲染对照。每折用独立输出目录。本次留一使用 `--holdout 0 --max-supplements 0 --correction identity`。
+- `--holdout 0` 从布窗、估计和融合前排除 view_0。其输入 RPC 用于渲染，启用测试扰动时该 RPC 也受到同样的采样协议，RGB 只作渲染对照。每折用独立输出目录。早期干净相机留一实验使用 `--holdout 0 --max-supplements 0 --correction identity --rpc-perturb-px 0`。
 - 默认 `--batch-size 2` 只把相同视数的窗口组一起编码。默认 `--render-tile 512` 控制目标画布分块，虚拟视图边长 `--low-side 1024`。默认 DSM 网格 `--dsm-resolution 0.5`，单位为米。
 - `--encode-only` 到神经网络输出为止。中断后在原命令加 `--resume`，若之前仅编码，去掉 `--encode-only`。程序校验文件路径、大小和修改时间、RPC 文本、精度与布窗签名，重用已原子写入的窗口预测。校正、融合、渲染重新计算。独立实验请使用不同输出目录。
 - 目前需要 CUDA。窗口编码和投影分批执行，主存保留各视图完整栅格，显存保留合并后的高斯和当前相机投影。降低 render-tile 只能减少部分峰值。在更大幅面上应预估主存、显存和磁盘，不能据 2048 样例推断可容纳任意幅面。整景 RPC 拟合不通过会停止，避免用未验证的近似投影。
@@ -95,7 +95,7 @@ D 的角点总位移不超过 10 px，逆矩阵受模型输出范围约束，本
 
 - run.json 记录场景 ENU 原点、整景 RPC 拟合误差、布窗方案和缓存签名。coverage_i.png 为布窗计数，最终覆盖以 geometry/view_i/support.tif 为准。windows.jsonl 记录每组的来源、局部校正及排除原因。
 - calibration.json 记录原 RPC 引用、候选矩阵、最终 applied、inverse、9×9 位移场。像方正向顺序为原 RPC 投影后左乘 applied。单位阵模式 identity 和只估计不应用的 estimate 都保留原相机。translation 只求平移，center、grid、hybrid 分别使用中心点、5×5 网格、中心加权网格。重复位置权重归一，Huber 迭代估计。独立位置不足 6、跨度或象限不足、条件数过大时降级为平移。
-- auto 用独立 SIFT 三视轨迹，两视交会后预测剩余一视。至少 24 条有效观测、覆盖 4 个空间格，中位数至少改善 0.2 px 且改善 10%，P90 恶化不超过 0.1 px，再做多相机联合复核。证据不足或联合复核失败会保留原相机。此检查衡量相对一致性，无法单独识别公共绝对偏差。参考相机和留出相机始终保留原始投影。
+- auto 用独立 SIFT 三视轨迹，两视交会后预测剩余一视。至少 24 条有效观测、覆盖 4 个空间格，中位数至少改善 0.2 px 且改善 10%，P90 恶化不超过 0.1 px，再做多相机联合复核。证据不足或联合复核失败会保留输入相机。此检查衡量相对一致性，公共绝对偏差需要独立基准。参考相机和留出相机始终保留输入投影。
 - 统一校正回写到各自的窗坐标，复用解码的 Up 与 XY 偏移做一次反投影，经 ECEF 转至场景 ENU。融合以窗内权重最大的有效点作锚，偏差大于等于 2 m 的点权重为零。跨视支持要求往返误差不超过 3 px、空间距离不超过 2 m。潜在遮挡单独处理。高斯按同源像素去重，旋转四元数，按局部视图密度补偿光学厚度。
 - geometry/view_i 下有椭球高、场景 ENU 点图和支持栅格。support.tif 六个波段为有效标记、融合贡献数、跨视支持数、冲突数、相对锚点的加权 RMS 距离及自身回投误差。geometry 下有场景 ENU 彩色点云和 UTM DSM，DSM 取有跨视支持且支持票不低于冲突票的点中各网格最高高程，同时输出计数。高程单位均为米，未覆盖区域为 NoData。
 - gaussians/view_i.npz 保存 14 列属性和源像素，定义见 format.json。renders 下包括每个原生卫星视角、相对水平面 20° 和 45° 各四个方向及一个俯视图。每张图同时输出 alpha、场景 Up 和排序深度。卫星深度为全局最高 Up 加 1 再减当前 Up，针孔深度为相机 z。只在真实目标图的有效像素上计算渲染指标，未覆盖区域计入误差。
@@ -103,19 +103,25 @@ D 的角点总位移不超过 10 px，逆矩阵受模型输出范围约束，本
 
 ### 几何校正的多视 tracks 评估
 
-启用 `--evaluate` 时，在确定整景校正矩阵后自动生成固定真值连接点，并在校正前后相机上进行独立的前方交会。评估本身使用 CPU 双精度，不参与模型校正候选选择。默认目标为 300 条空间均匀分布、至少三视可见的 tracks。对于每张源图，在规则像素格网上从真值 height 和真值 RPC 反算物点，正向投影至其余视图，用图像有效掩码、双线性高程支持、局部高程起伏和目标高程一致性检查可见性。随后在公共 ENU 平面做最远点采样，去除距离不足 1 m 的重复点，优先保证各视图都存在观测。`--track-count` 必须大于 100，`--track-min-views` 默认 3，`--track-height-tolerance` 和 `--track-surface-relief` 分别默认为 3 m 和 6 m。几何条件不足导致共同成功的 tracks 不超过 100，或者有视图缺少共同有效观测时，报告会明确给出不完整状态。
+输入测试数据的 RPC 为真值 RPC。`--evaluate` 默认先在干净 RPC 和 height 上生成并保存固定真值 tracks，随后独立扰动全部视图的 RPC，最后把扰动相机用于布窗、局部 RPC 拟合、raymap、模型预测和整景校正。影像、height 和输入 RPC 文件均保持原样。评估使用 CPU 双精度进行校正前后前方交会，真值 tracks 不参与模型推理和校正候选选择。
 
-记输入 RPC 的精确正向投影为 \(f_i(X)\)，全幅像方校正矩阵为 \(A_i\)，固定真值像点为 \(p_{it}\)。对每条 track，在校正前令 \(A_i=I\)，校正后使用 `calibration.json` 中实际应用的 `applied` 矩阵。分别求解
+`--rpc-perturb-px 5` 指定每张图四角最大位移为 5 px，`--rpc-perturb-px 3 10` 从区间内独立抽取最大位移。`--evaluate` 默认使用 3–10 px，`--rpc-perturb-px 0` 对应干净相机对照。`--rpc-perturb-mode` 支持 `mixed`（默认，继承训练扰动形状）、`translation`（平移）、`affine`（旋转、缩放、剪切和平移组成的仿射）。`--rpc-perturb-seed` 默认 20261219，与场景 ID、视图 ID 共同决定采样，支持重现实验。每景的 `rpc_perturbation.json` 记录实际注入矩阵、逆矩阵、最大像素位移和前后 RPC 指纹，`perturbed_rpcs/` 单独保存派生相机，`--resume` 验证原参数后继续使用相同相机。
+
+默认全部视图包括参考视图均施加扰动。当前模型以参考相机为固定基准，其绝对位置误差可能保留在重建中，tracks 反映各相机的相对几何一致性。加 `--keep-reference-clean` 时，先确定参考视图并保留其真值 RPC，其余视图进行扰动，和训练时的参考规范一致。
+
+默认目标为 300 条空间均匀分布、至少三视可见的 tracks。对于每张源图，在规则像素格网上从真值 height 和真值 RPC 反算物点，正向投影至其余视图，用图像有效掩码、双线性高程支持、局部高程起伏和目标高程一致性检查可见性。随后在公共 ENU 平面做最远点采样，去除距离不足 1 m 的重复点，优先保证各视图都存在观测。`--track-count` 必须大于 100，`--track-min-views` 默认 3，`--track-height-tolerance` 和 `--track-surface-relief` 分别默认为 3 m 和 6 m。几何条件不足导致共同成功的 tracks 不超过 100，或者有视图缺少共同有效观测时，报告会明确给出不完整状态。
+
+记真值 RPC 的精确正向投影为 \(f_i(X)\)，注入的全幅扰动为 \(D_i\)，固定真值像点为 \(p_{it}=f_i(X_t^{GT})\)。扰动 RPC 的投影为 \(D_i f_i(X)\)。校正前令 \(A_i=I\)，校正后使用 `calibration.json` 中实际应用的 `applied` 矩阵。分别求解
 
 \[
-\hat X_t = \arg\min_{X\in\mathbb{R}^3}\sum_{i\in V_t}\left\|A_i f_i(X)-p_{it}\right\|_2^2.
+\hat X_t = \arg\min_{X\in\mathbb{R}^3}\sum_{i\in V_t}\left\|A_i D_i f_i(X)-p_{it}\right\|_2^2.
 \]
 
 参数 \(X=(E,N,U)\) 是场景 ENU 米制坐标，计算时转为大地坐标并直接调用原始 RPC。该方式避免局部或全幅 ENU RPC 拟合近似影响亚像素评估。初始物点通过输入 RPC 的共同高度偏置和各观测射线求得，三个物方坐标均自由优化。每条 track 独立使用双精度 Levenberg–Marquardt，0.1 m 中心差分雅可比、最多 40 次迭代，检查投影有效性、奇异值比和收敛状态。所有满足可见性条件的像点都参加普通最小二乘。校正前后统一使用共同求解成功的 tracks 统计，不按残差大小截断。
 
-最终对每个观测保存 \(d_{it}=A_i f_i(\hat X_t)-p_{it}\) 的行、列有符号分量以及 \(e_{it}=\|d_{it}\|_2\)。`calibration_tracks` 目录包括 `observations.csv`（每条 track 和每张可见视图的坐标及误差）、`tracks.csv`（物方坐标、交会状态及每条 track 的统计）、`views.csv`（每视图统计）、`track_view_errors_px.csv`（按 track 和视图展开的前后误差矩阵）和 `summary.json`（全部共同有效观测的 MAE、中位数、RMSE、P90、P95、最大值和支持量）。不可见或无法交会的记录保留空项和状态。原图 `view_<id>_corrected.png` 以真实像素尺度从真值点画向重投影点。额外 `view_<id>_corrected_x10.png` 和 `view_<id>_before_x10.png` 默认放大位移十倍，标注 track 编号与原尺度距离，倍率由 `--track-arrow-scale` 控制。全数据集的 `dataset_track_summary.json` 合并各场景的实际共同观测重新计算分位数。
+最终对每个观测保存 \(d_{it}=A_i D_i f_i(\hat X_t)-p_{it}\) 的行、列有符号分量以及 \(e_{it}=\|d_{it}\|_2\)。`calibration_tracks` 目录包括 `truth_tracks.npz`（扰动前固定构建的真值观测）、`observations.csv`（每条 track 和每张可见视图的坐标及误差）、`tracks.csv`（物方坐标、交会状态及每条 track 的统计）、`views.csv`（每视图统计）、`track_view_errors_px.csv`（按 track 和视图展开的前后误差矩阵）和 `summary.json`（全部共同有效观测的 MAE、中位数、RMSE、P90、P95、最大值和支持量）。不可见或无法交会的记录保留空项和状态。原图 `view_<id>_corrected.png` 以真实像素尺度从真值点画向重投影点。额外 `view_<id>_corrected_x10.png` 和 `view_<id>_before_x10.png` 默认放大位移十倍，标注 track 编号与原尺度距离，倍率由 `--track-arrow-scale` 控制。全数据集的 `dataset_track_summary.json` 合并各场景的实际共同观测重新计算分位数。
 
-使用输入 RPC 和 height 构造真值时，单位阵校正前的残差理论上接近零。该评估用于检验模型校正是否保持输入相机的几何一致性。已知独立的干净 RPC 时，通过 `--track-truth-root` 指向保留相同像素网格和视图 ID 的真值数据集，可以正确检验模型对输入 RPC 误差的修复效果。所有相机共有的绝对定位偏差可能由自由物方交会吸收，因此重投影残差衡量的是像方相容性，绝对精度还需要独立控制点。
+在干净相机对照组 `--rpc-perturb-px 0` 中，校正前残差理论上接近零。对于历史上已经在外部施加扰动的数据，使用 `--rpc-perturb-px 0 --track-truth-root` 指向保留相同像素网格和视图 ID 的干净数据集。所有相机共有的绝对定位偏差可能由自由物方交会吸收，因此重投影残差衡量的是像方相容性，绝对精度还需要独立控制点。
 
 已有整景推理结果可以直接读取 `run.json` 和 `calibration.json`，在 CPU 重新生成上述评估，无需运行神经网络或渲染。
 
@@ -126,7 +132,9 @@ python -m scripts.evaluate_full_frame_tracks \
   --track-count 300 --track-min-views 3 --track-arrow-scale 10
 ```
 
-单个场景用 `--scene-id 917` 替换 `--all-scenes`。有独立干净 RPC 时同时添加 `--track-truth-root ./data/JAX_clean_prepared`。
+单个场景用 `--scene-id 917` 替换 `--all-scenes`。对集成扰动的测试，`--input` 始终指向原干净数据集。复评自动从本次输出读取已保存的派生 RPC 和固定 truth tracks，不需要重新加扰动或重新运行模型。该命令中的 track 数量参数用于旧版没有保存控制集的结果，集成测试优先使用已保存的控制集及原采样条件。
+
+集成扰动的实际验收使用五视 2048×2048 样例、阶段三 U3000 权重、FP16、`--rpc-perturb-px 3 8 --rpc-perturb-seed 20261219`。五视均成功按规定幅度扰动，包括参考视图。300 条真值 tracks 在扰动前生成并保存，1394 个有效像点全部完成交会。模型校正的 MAE 从 3.9681 px 降至 1.9538 px。使用清单中已知正确逆仿射则降至 0.000242 px。独立 CPU 复评的真值观测和所有整体统计与首次评估逐项完全一致，原始五个 RPC 的 SHA256 均保持一致。
 
 本机五视 2048×2048 样例的 300 条 tracks 共有 1394 个可见像点，全部通过双精度交会。以四个非参考视图各自约 3–6 px 的已知全幅仿射扰动构造输入，使用同一批独立干净 RPC 真值 tracks，得到以下结果。模型为高程结构微调后的阶段三 U3000，校正模式为 auto。已知逆仿射使用完全相同的观测表，用于检验评估的变换方向和求解正确性。
 

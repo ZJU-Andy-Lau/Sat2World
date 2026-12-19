@@ -9,8 +9,10 @@ import torch
 from rasterio.errors import NotGeoreferencedWarning
 
 from dataset.enu_full_frame import indexed_directories, read_views
+from dataset.full_frame_rpc_perturbation import load_test_rpcs
 from engine.full_frame_track_evaluation import (add_track_arguments, evaluate_calibration_tracks,
-                                               pooled_track_statistics, validate_track_arguments)
+                                               load_truth_tracks, pooled_track_statistics, prepare_truth_tracks,
+                                               validate_track_arguments)
 from geometry.enu_rpc import ENUFrame
 from scripts.phase1_match import atomic_json
 
@@ -49,7 +51,27 @@ def main():
             if not set(map(int, saved)) <= views.keys():
                 raise ValueError("saved calibration references unknown input views")
             matrices = {int(i): row["applied"] for i, row in saved.items()}
-            result = evaluate_calibration_tracks(views, ENUFrame.at(run["scene_origin"]), matrices, out, args)
+            scene_args = argparse.Namespace(**vars(args))
+            truth_views = truth_tracks = None
+            frame = ENUFrame.at(run["scene_origin"])
+            if run.get("rpc_perturbation"):
+                if args.track_truth_root is not None:
+                    raise ValueError("integrated perturbation runs use the original clean --input as truth")
+                truth_views = views
+                views = load_test_rpcs(truth_views, source)
+                track_file = source / "calibration_tracks" / "truth_tracks.npz"
+                if track_file.is_file():
+                    frame, truth_tracks, options = load_truth_tracks(track_file)
+                    for key, value in options.items():
+                        setattr(scene_args, key, value)
+                    print(f"[tracks] reusing {len(truth_tracks.truth)} saved truth tracks", flush=True)
+                else:
+                    for key in ("track_count", "track_min_views", "track_height_tolerance", "track_surface_relief"):
+                        if key in run["args"]:
+                            setattr(scene_args, key, run["args"][key])
+                    frame, truth_tracks = prepare_truth_tracks(truth_views, out, scene_args)
+            result = evaluate_calibration_tracks(views, frame, matrices, out, scene_args,
+                                                 truth_views=truth_views, tracks=truth_tracks)
             results.append({"scene_id": scene_id, "output": str(out), **result})
         except Exception as exc:
             if not args.all_scenes:

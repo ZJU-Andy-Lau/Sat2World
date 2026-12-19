@@ -12,9 +12,11 @@ import torch
 
 from dataset.enu_full_frame import build_inputs, indexed_directories, plan_windows, read_views
 from dataset.enu_epoch_dataset import _reference_origin
+from dataset.full_frame_rpc_perturbation import prepare_test_rpcs
 from dataset.phase1_dataset import UnusableCrop, cached_rpc
 from engine.enu_ddp import amp_context, resolve_precision
-from engine.full_frame_track_evaluation import add_track_arguments, pooled_track_statistics, validate_track_arguments
+from engine.full_frame_track_evaluation import (add_track_arguments, pooled_track_statistics,
+                                               prepare_truth_tracks, validate_track_arguments)
 from geometry.enu_bundle import pixel_affine
 from geometry.phase1_geometry import SIZE
 from geometry.enu_rpc import ENUFrame, fit_enu_rpc, RPCFitError
@@ -48,7 +50,12 @@ def parse_args():
     p.add_argument("--low-side", type=int, default=1024)
     p.add_argument("--dsm-resolution", type=float, default=.5)
     p.add_argument("--resume", action="store_true", help="Reuse complete neural predictions in this output")
-    p.add_argument("--evaluate", action="store_true", help="Read per-view heights only after inference for scoring")
+    p.add_argument("--evaluate", action="store_true", help="Evaluate geometry with fixed truth tracks and truth heights")
+    p.add_argument("--rpc-perturb-px", type=float, nargs="+", metavar="PX",
+                   help="One fixed or two min/max full-image corner displacements; 0 is a clean control")
+    p.add_argument("--rpc-perturb-mode", choices=("mixed", "translation", "affine"), default="mixed")
+    p.add_argument("--rpc-perturb-seed", type=int, default=20261219)
+    p.add_argument("--keep-reference-clean", action="store_true", help="Hold the selected reference RPC at its truth value")
     add_track_arguments(p)
     p.add_argument("--export-ply", action="store_true", help="Also export a standard 3DGS PLY")
     p.add_argument("--encode-only", action="store_true")
@@ -58,6 +65,15 @@ def parse_args():
             or (a.height_m is not None and not math.isfinite(a.height_m))):
         p.error("invalid height, size, overlap or window count")
     validate_track_arguments(p, a)
+    if a.rpc_perturb_px is None:
+        a.rpc_perturb_px = [3., 10.] if a.evaluate and a.track_truth_root is None else [0., 0.]
+    if len(a.rpc_perturb_px) == 1:
+        a.rpc_perturb_px *= 2
+    if (len(a.rpc_perturb_px) != 2 or not all(math.isfinite(x) for x in a.rpc_perturb_px)
+            or not 0 <= a.rpc_perturb_px[0] <= a.rpc_perturb_px[1] or a.rpc_perturb_seed < 0):
+        p.error("--rpc-perturb-px needs one nonnegative magnitude or a nonnegative ordered range")
+    if a.rpc_perturb_px[1] > 0 and a.track_truth_root is not None:
+        p.error("integrated RPC perturbation expects clean --input RPCs; use --rpc-perturb-px 0 for an external truth root")
     return a
 
 
@@ -137,27 +153,50 @@ def infer_scene(args, model, cfg, kind, device, precision, checkpoint_step, *, s
     start = time.monotonic()
     out = args.output
     out.mkdir(exist_ok=True, parents=True)
-    if any(out.iterdir()) and not (args.resume and (out/"run.json").exists()):
+    run_path = out/"run.json"
+    if any(out.iterdir()) and not (args.resume and (run_path.exists() or (out/"rpc_perturbation.json").exists()
+                                      or (out/"calibration_tracks"/"truth_tracks.npz").exists())):
         raise ValueError("use an empty directory or --resume with an existing run")
+    if run_path.exists():
+        old_args = json.loads(run_path.read_text())["args"]
+        if old_args.get("rpc_perturb_px", [0., 0.]) != args.rpc_perturb_px:
+            raise ValueError("RPC perturbation amplitude changed; use a new output directory")
     torch.cuda.reset_peak_memory_stats(device)
-    all_views = read_views(args.input, args.scene_id, out, scene_dir=scene_dir)
-    if not set(args.holdout) <= all_views.keys():
+    clean_views = read_views(args.input, args.scene_id, out, scene_dir=scene_dir)
+    if not set(args.holdout) <= clean_views.keys():
         raise ValueError("unknown heldout view")
-    views = {i: v for i, v in all_views.items() if i not in args.holdout and min(v.full_hw) >= 512}
+    all_views, plan_args = clean_views, args
+    truth_frame = truth_tracks = perturbation = None
+    if args.rpc_perturb_px[1] > 0:
+        if args.evaluate:
+            truth_frame, truth_tracks = prepare_truth_tracks(clean_views, out/"calibration_tracks", args)
+        keep_clean = None
+        if args.keep_reference_clean:
+            keep_clean = args.reference_view
+            if keep_clean is None:
+                candidates = {i: v for i, v in clean_views.items() if i not in args.holdout and min(v.full_hw) >= SIZE}
+                keep_clean, _, _, _ = plan_windows(candidates, args, cfg["data"]["min_footprint_iou"])
+            plan_args = argparse.Namespace(**{**vars(args), "reference_view": keep_clean})
+        all_views, perturbation = prepare_test_rpcs(clean_views, out, args.scene_id, args.rpc_perturb_px,
+                                                    args.rpc_perturb_seed, args.rpc_perturb_mode, clean_reference=keep_clean)
+        print(f"[rpc] perturbation {args.rpc_perturb_px}px ({args.rpc_perturb_mode}), clean reference={keep_clean}", flush=True)
+    views = {i: v for i, v in all_views.items() if i not in args.holdout and min(v.full_hw) >= SIZE}
     print("[plan] selecting source windows", flush=True)
-    ref, groups, masks, plan = plan_windows(views, args, cfg["data"]["min_footprint_iou"])
+    ref, groups, masks, plan = plan_windows(views, plan_args, cfg["data"]["min_footprint_iou"])
     print(f"[plan] reference={ref}, groups={len(groups)}, base={plan['base_groups']}", flush=True)
     digest = signature(args, all_views, groups, precision)
-    if (out/"run.json").exists() and json.loads((out/"run.json").read_text())["signature"] != digest:
+    if run_path.exists() and json.loads(run_path.read_text())["signature"] != digest:
         raise ValueError("input files, checkpoint, precision or window plan changed")
     global_h = float(np.median([g["origin"][2] for g in groups]))
     frame = ENUFrame.at(_reference_origin(views[ref], (0, 0, *views[ref].full_hw), global_h))
     rpcs, fits = {}, {}
     for i, v in all_views.items():
         rpcs[i], fits[i] = fit_enu_rpc(cached_rpc(v.rpc_path), frame, v.full_hw, cfg["data"]["fit"])
-    atomic_json(out/"run.json", {"args": json.loads(json.dumps(vars(args), default=str)), "reference": ref,
+    atomic_json(run_path, {"args": json.loads(json.dumps(vars(args), default=str)), "reference": ref,
                 "checkpoint_step": checkpoint_step, "kind": kind, "signature": digest,
-                "scene_origin": frame.origin.tolist(), "full_rpc_fit": fits, "precision": precision, "plan": plan})
+                "scene_origin": frame.origin.tolist(), "full_rpc_fit": fits, "precision": precision, "plan": plan,
+                "rpc_perturbation": "rpc_perturbation.json" if perturbation is not None else None,
+                "track_enu_origin": truth_frame.origin.tolist() if truth_frame is not None else None})
     cache = out/"cache"
     cache.mkdir(exist_ok=True)
     for i, mask in masks.items():
@@ -171,7 +210,8 @@ def infer_scene(args, model, cfg, kind, device, precision, checkpoint_step, *, s
                 "failed": sum("failure" in group for group in groups)}
     from engine.enu_full_frame import reconstruct
     return reconstruct(model, cfg, kind, device, precision, args, all_views, views, groups, observations,
-                       frame, ref, rpcs, start)
+                       frame, ref, rpcs, start, truth_views=clean_views if perturbation is not None else None,
+                       truth_frame=truth_frame, truth_tracks=truth_tracks, perturbation=perturbation)
 
 
 @torch.inference_mode()

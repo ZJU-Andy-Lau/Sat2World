@@ -2,17 +2,21 @@
 
 from collections import Counter
 import csv
+import json
 import math
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image
+import torch
 
 from dataset.enu_full_frame import read_views
+from dataset.enu_epoch_dataset import _reference_origin
 from dataset.io import read_image_tif
-from dataset.phase1_dataset import cached_rpc
-from geometry.full_frame_tracks import build_tracks, triangulate_tracks
+from dataset.phase1_dataset import UnusableCrop, cached_rpc
+from geometry.enu_rpc import ENUFrame
+from geometry.full_frame_tracks import ControlTracks, build_tracks, triangulate_tracks
 from scripts.phase1_match import atomic_json
 
 
@@ -30,6 +34,55 @@ def validate_track_arguments(parser, args):
             or not all(math.isfinite(x) and x > 0 for x in (args.track_height_tolerance, args.track_surface_relief))
             or not math.isfinite(args.track_arrow_scale) or args.track_arrow_scale < 1):
         parser.error("track count must exceed 100, minimum views >= 2, positive tolerances and arrow scale >= 1")
+
+
+def _track_options(args):
+    return {key: getattr(args, key) for key in ("track_count", "track_min_views", "track_height_tolerance", "track_surface_relief")}
+
+
+def save_truth_tracks(path, frame, tracks, args):
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("wb") as stream:
+        np.savez_compressed(stream, origin=frame.origin.numpy(), view_ids=np.asarray(tracks.view_ids),
+                            anchor=tracks.anchor.numpy(), truth=tracks.truth.numpy(), pixels=tracks.pixels.numpy(),
+                            visible=tracks.visible.numpy(), options=json.dumps(_track_options(args)))
+    temporary.replace(path)
+
+
+def load_truth_tracks(path):
+    with np.load(path, allow_pickle=False) as archive:
+        frame = ENUFrame.at(archive["origin"])
+        tracks = ControlTracks(tuple(map(int, archive["view_ids"])), *(torch.from_numpy(archive[key]) for key in
+                                                                        ("anchor", "truth", "pixels", "visible")))
+        options = json.loads(str(archive["options"]))
+    return frame, tracks, options
+
+
+def prepare_truth_tracks(views, output, args):
+    """Build and save the control set before cameras are perturbed or inferred."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    views = dict(sorted(views.items()))
+    path = output / "truth_tracks.npz"
+    if path.is_file():
+        frame, tracks, options = load_truth_tracks(path)
+        if tracks.view_ids != tuple(views) or options != _track_options(args):
+            raise ValueError("saved truth tracks use other views or settings; use a new output directory")
+        return frame, tracks
+    for view in views.values():
+        try:
+            h = float(cached_rpc(view.rpc_path).HEIGHT_OFF)
+            frame = ENUFrame.at(_reference_origin(view, (0, 0, *view.full_hw), h))
+            break
+        except UnusableCrop:
+            continue
+    else:
+        raise ValueError("no truth RPC can define an ENU control-track frame")
+    tracks = build_tracks(views, {i: cached_rpc(v.rpc_path) for i, v in views.items()}, frame,
+                          args.track_count, args.track_min_views, args.track_height_tolerance, args.track_surface_relief)
+    save_truth_tracks(path, frame, tracks, args)
+    print(f"[tracks] prepared {len(tracks.truth)} truth tracks before RPC perturbation", flush=True)
+    return frame, tracks
 
 
 def error_stats(values):
@@ -95,18 +148,18 @@ def _arrows(rgb, truth, projected, track_ids, path, scale):
     Image.fromarray(image).save(path)
 
 
-def evaluate_calibration_tracks(views, frame, corrections, output, args):
+def evaluate_calibration_tracks(views, frame, corrections, output, args, *, truth_views=None, tracks=None):
     """Build fixed truth correspondences, intersect, and publish per-observation results."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     views = dict(sorted(views.items()))
-    truth_views = views
-    if args.track_truth_root is not None:
+    if truth_views is None and args.track_truth_root is not None:
         rpc_dir = output / "truth_rpcs"
         rpc_dir.mkdir(exist_ok=True)
         truth_views = read_views(args.track_truth_root, args.scene_id, rpc_dir)
-        if truth_views.keys() != views.keys() or any(truth_views[i].full_hw != views[i].full_hw for i in views):
-            raise ValueError("truth RPC dataset must contain the same view IDs and pixel grids")
+    truth_views = views if truth_views is None else dict(sorted(truth_views.items()))
+    if truth_views.keys() != views.keys() or any(truth_views[i].full_hw != views[i].full_hw for i in views):
+        raise ValueError("truth RPC dataset must contain the same view IDs and pixel grids")
     original = {i: cached_rpc(v.rpc_path) for i, v in views.items()}
     truth_rpc = {i: cached_rpc(v.rpc_path) for i, v in truth_views.items()}
     same_rpc = all(Path(views[i].rpc_path).read_bytes() == Path(truth_views[i].rpc_path).read_bytes() for i in views)
@@ -116,8 +169,12 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args):
         if (matrix.shape != (3, 3) or not np.isfinite(matrix).all() or not np.allclose(matrix[2], (0., 0., 1.))
                 or abs(np.linalg.det(matrix[:2, :2])) < 1e-8):
             raise ValueError(f"invalid applied affine for view {i}")
-    tracks = build_tracks(truth_views, truth_rpc, frame, args.track_count, args.track_min_views,
-                          args.track_height_tolerance, args.track_surface_relief)
+    if tracks is None:
+        tracks = build_tracks(truth_views, truth_rpc, frame, args.track_count, args.track_min_views,
+                              args.track_height_tolerance, args.track_surface_relief)
+    if tracks.view_ids != tuple(views):
+        raise ValueError("fixed tracks do not refer to the input view IDs")
+    save_truth_tracks(output / "truth_tracks.npz", frame, tracks, args)
     print(f"[tracks] scene {args.scene_id}: {len(tracks.truth)}/{args.track_count} truth tracks", flush=True)
     before = triangulate_tracks(tracks, original, frame, identity)
     after = triangulate_tracks(tracks, original, frame, corrected)
