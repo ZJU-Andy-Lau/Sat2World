@@ -8,7 +8,7 @@ _STOPS = np.array([[8, 25, 100], [0, 110, 195], [0, 185, 190],
                    [83, 193, 65], [255, 236, 45]], dtype=np.float64)
 _LUT = np.stack([np.interp(np.linspace(0, 1, 256), np.linspace(0, 1, len(_STOPS)), channel)
                  for channel in _STOPS.T], axis=-1).round().astype(np.uint8)
-HEIGHT_PERCENTILES = (2, 98)
+HEIGHT_PERCENTILES = (1, 99)
 
 
 def height_percentile_range(finite_values, *, overwrite_input=False):

@@ -165,15 +165,35 @@ def test_residual_arrow_has_visible_shaft_and_outline(tmp_path):
     truth = np.array([[1000., 1000.]])
     projected = np.array([[1000., 1005.]])
     path = tmp_path/"residual.png"
-    _arrows(image, truth, projected, [0], path, 10.)
+    _arrows(image, truth, projected, path, 10.)
     with Image.open(path) as saved:
         assert saved.size == (2048, 2048)
         rgb = np.asarray(saved)
     shaft = rgb[990:1011, 1025]
     assert (shaft == (255, 55, 75)).all(-1).sum() >= 6
     assert (shaft == (0, 0, 0)).all(-1).any()
-    np.testing.assert_array_equal(rgb[1000, 1050], (255, 55, 75))
+    np.testing.assert_array_equal(rgb[1000, 1045], (255, 55, 75))
     np.testing.assert_array_equal(rgb[1000, 1062], (180, 180, 180))
+
+
+def test_short_arrows_preserve_direction_and_color_without_labels(tmp_path, monkeypatch):
+    import cv2
+    from engine.full_frame_track_evaluation import _arrows
+
+    monkeypatch.setattr(cv2, "putText", lambda *a, **k: pytest.fail("residual images must have no numeric labels"))
+    image = np.full((2048, 2048, 3), 180, dtype=np.uint8)
+    truth = np.array([[row, 500.] for row in (100, 200, 300, 400, 500, 600)])
+    projected = truth + np.array([[0, .01], [0, 1.], [0, 3.], [0, 3.01], [0, 0], [np.nan, np.nan]])
+    path = tmp_path/"short.png"
+    _arrows(image, truth, projected, path, 1.)
+    rgb = np.asarray(Image.open(path))
+    for row, color in zip((100, 200, 300, 400), ((60,235,90), (255,235,0), (255,235,0), (255,55,75))):
+        np.testing.assert_array_equal(rgb[row, 512], color)
+        # All four nonzero errors have a visible triangular head and shaft.
+        assert (rgb[row-5:row+6, 516:520] == color).all(-1).sum() > 10
+        np.testing.assert_array_equal(rgb[row, 487], (180,180,180))
+    np.testing.assert_array_equal(rgb[500, 512], (180,180,180))
+    np.testing.assert_array_equal(rgb[600, 512], (180,180,180))
 
 
 def test_truth_tracks_are_saved_before_noise_and_reused(scene, tmp_path, monkeypatch):

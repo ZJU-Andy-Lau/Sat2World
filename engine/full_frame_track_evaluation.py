@@ -26,7 +26,7 @@ def add_track_arguments(parser):
     parser.add_argument("--track-min-views", type=int, default=3, help="Minimum visible cameras per truth track")
     parser.add_argument("--track-height-tolerance", type=float, default=3., help="DSM visibility tolerance in metres")
     parser.add_argument("--track-surface-relief", type=float, default=6., help="Maximum local DSM relief in metres")
-    parser.add_argument("--track-arrow-scale", type=float, default=10., help="Additional magnified residual arrows (true scale is always saved)")
+    parser.add_argument("--track-arrow-scale", type=float, default=10., help="Additional residual-arrow magnification before minimum-length display")
     parser.add_argument("--track-truth-root", type=Path, help="Prepared reference images/heights and independent clean RPCs")
 
 
@@ -124,37 +124,45 @@ def pooled_track_statistics(scene_outputs):
     return {"paired_observations": len(before), "overall": {"before": error_stats(before), "after": error_stats(after)}}
 
 
-def _arrows(rgb, truth, projected, track_ids, path, scale):
+def _arrows(rgb, truth, projected, path, scale):
     image = rgb.copy()
     factor = 16
     # At 2048 px the colored shaft is 6 px wide; keep it readable when the
     # full native image is scaled down for viewing. The dark outline provides
     # contrast over bright rooftops as well as dark terrain.
     width = max(4, min(12, round(max(image.shape[:2]) * .003)))
-    outline = width + max(2, width // 2)
-    font_scale = max(.45, .55 * width / 6)
-    text_width = max(1, round(width / 3))
+    border = max(1, width // 3)
+    minimum_length = 4 * width
 
     def pixel(rc):
         return tuple(np.rint(np.clip(rc[::-1] * factor, -1e8, 1e8)).astype(int))
 
-    for track_id, point, estimate in zip(track_ids, truth, projected, strict=True):
+    for point, estimate in zip(truth, projected, strict=True):
         start = pixel(point)
-        cv2.circle(image, start, width*factor, (0, 0, 0), text_width+2, cv2.LINE_AA, 4)
-        cv2.circle(image, start, width*factor, (255, 255, 255), text_width, cv2.LINE_AA, 4)
-        if np.isfinite(estimate).all():
-            error = float(np.linalg.norm(estimate-point))
-            end = pixel(point + scale*(estimate-point))
-            color = (60, 235, 90) if error <= 1 else (255, 180, 25) if error <= 3 else (255, 55, 75)
-            cv2.arrowedLine(image, start, end, (0, 0, 0), outline, cv2.LINE_AA, 4, .25)
-            cv2.arrowedLine(image, start, end, color, width, cv2.LINE_AA, 4, .25)
-            caption = f"{track_id}:{error:.1f}"
-        else:
-            color, caption = (255, 55, 75), f"{track_id}:NA"
-        if scale > 1:
-            pos = tuple(np.rint(point[::-1] + (width+3, -width-3)).astype(int))
-            cv2.putText(image, caption, pos, cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), text_width+3, cv2.LINE_AA)
-            cv2.putText(image, caption, pos, cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, text_width, cv2.LINE_AA)
+        cv2.circle(image, start, width*factor, (0, 0, 0), border+2, cv2.LINE_AA, 4)
+        cv2.circle(image, start, width*factor, (255, 255, 255), border, cv2.LINE_AA, 4)
+        if not np.isfinite(estimate).all():
+            continue
+        delta = estimate-point
+        error = float(np.linalg.norm(delta))
+        color = (60, 235, 90) if error < 1 else (255, 235, 0) if error <= 3 else (255, 55, 75)
+        if error == 0:
+            # A zero vector has no direction; mark it as a green ring.
+            cv2.circle(image, start, width*factor, color, border, cv2.LINE_AA, 4)
+            continue
+        direction = delta/error
+        tip = point + max(scale*error, minimum_length)*direction
+        neck = tip - 1.7*width*direction
+        normal = np.array([-direction[1], direction[0]])
+        triangle = np.array([pixel(tip), pixel(neck + 1.2*width*normal),
+                             pixel(neck - 1.2*width*normal)], dtype=np.int32)
+        # A filled triangular tip remains recognizable even when a small true
+        # displacement would produce a short, rounded OpenCV arrow.
+        cv2.line(image, start, pixel(neck), (0, 0, 0), width+2*border, cv2.LINE_AA, 4)
+        cv2.fillConvexPoly(image, triangle, (0, 0, 0), cv2.LINE_AA, 4)
+        cv2.polylines(image, [triangle], True, (0, 0, 0), 2*border, cv2.LINE_AA, 4)
+        cv2.line(image, start, pixel(neck), color, width, cv2.LINE_AA, 4)
+        cv2.fillConvexPoly(image, triangle, color, cv2.LINE_AA, 4)
     Image.fromarray(image).save(path)
 
 
@@ -236,11 +244,10 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args, *, trut
         rgb = read_image_tif(views[view_id].image_path).permute(1, 2, 0).numpy()
         rgb = np.clip(rgb*255+.5, 0, 255).astype(np.uint8)
         selected = observed[:, j]
-        ids = np.flatnonzero(selected)
-        _arrows(rgb, truth[selected, j], new[selected, j], ids, output / f"view_{view_id}_corrected.png", 1.)
+        _arrows(rgb, truth[selected, j], new[selected, j], output / f"view_{view_id}_corrected.png", 1.)
         if args.track_arrow_scale > 1:
             for name, points in (("before", old), ("corrected", new)):
-                _arrows(rgb, truth[selected, j], points[selected, j], ids,
+                _arrows(rgb, truth[selected, j], points[selected, j],
                         output / f"view_{view_id}_{name}_x{args.track_arrow_scale:g}.png", args.track_arrow_scale)
 
     stats_fields = list(_flat_stats([], []))
@@ -284,13 +291,13 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args, *, trut
     for row in view_rows:
         i = row["view_id"]
         lines.append(f"| {i} | {row['paired_observations']} | {fmt(row['applied_max_shift_px'])} | {fmt(row['before_mean_px'])} | {fmt(row['after_mean_px'])} | "
-                     f"{fmt(row['after_median_px'])} | [原尺度](view_{i}_corrected.png) |")
+                     f"{fmt(row['after_median_px'])} | [残差方向](view_{i}_corrected.png) |")
     lines += ["", f"整体 MAE 从 {fmt(summary['overall']['before']['mean_px'])} px 变化到 "
                     f"{fmt(summary['overall']['after']['mean_px'])} px。", "",
               "[观测明细](observations.csv) · [每条 track](tracks.csv) · [每视图](views.csv) · [误差矩阵](track_view_errors_px.csv)",
-              "", "箭头从真值像点指向重投影像点，白圈为真值位置。粗箭头与黑色描边提高可见性。绿色 ≤1 px，橙色 ≤3 px，红色 >3 px。"]
+              "", "箭头以真值像点为起点，方向指向重投影像点。为便于观察，非零残差的显示长度至少为箭杆宽度的四倍。绿色 <1 px，黄色 1–3 px，红色 >3 px，颜色由原始误差决定。零残差为绿色圈，无法交会为白圈。实际误差请查阅表格。"]
     if args.track_arrow_scale > 1:
-        lines.append(f"文件名带 x{args.track_arrow_scale:g} 的图像将箭头位移放大相应倍数，标注 track 编号及原尺度误差。")
+        lines.append(f"文件名带 x{args.track_arrow_scale:g} 的图像先按相应倍数放大位移，再应用最小显示长度。")
     if same_rpc:
         lines.append("本次真值像点由输入 RPC 构造，校正前误差理论上接近零。该结果衡量相对于输入 RPC 的一致性。")
     if not applied_views:

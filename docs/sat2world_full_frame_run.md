@@ -98,7 +98,8 @@ D 的角点总位移不超过 10 px，逆矩阵受模型输出范围约束，本
 - `--evaluate` 时，`--correction auto` 默认直接应用模型的 hybrid 全幅拟合，以便评价模型自身预测能力，避免独立光学验收门槛将预测全部回退为单位阵。显式 `--correction hybrid` 等价。无 `--evaluate` 时的 auto 以及显式 `--correction verified` 使用独立 SIFT 三视轨迹，两视交会后预测剩余一视。至少 24 条有效观测、覆盖 4 个空间格，中位数至少改善 0.2 px 且改善 10%，P90 恶化不超过 0.1 px，再做多相机联合复核。证据不足或联合复核失败会保留输入相机。参考相机和留出相机始终保留输入投影。`calibration.json` 记录实际矩阵、最大应用位移和回退原因；报告列出有效校正视图数量，`identity_only` 表示没有实际应用非单位矩阵。旧有推理可用原扰动参数和 `--resume --correction hybrid` 复用模型窗口缓存，重新拟合并评估。
 - 统一校正回写到各自的窗坐标，复用解码的 Up 与 XY 偏移做一次反投影，经 ECEF 转至场景 ENU。融合以窗内权重最大的有效点作锚，偏差大于等于 2 m 的点权重为零。跨视支持要求往返误差不超过 3 px、空间距离不超过 2 m。潜在遮挡单独处理。高斯按同源像素去重，旋转四元数，按局部视图密度补偿光学厚度。
 - geometry/view_i 下有椭球高、场景 ENU 点图和支持栅格。support.tif 六个波段为有效标记、融合贡献数、跨视支持数、冲突数、相对锚点的加权 RMS 距离及自身回投误差。geometry 下有场景 ENU 彩色点云和 UTM DSM，DSM 取有跨视支持且支持票不低于冲突票的点中各网格最高高程，同时输出计数。高程单位均为米，未覆盖区域为 NoData。
-- 全场景合并各视图的有效预测像素，使用 2%–98% 分位数构建深蓝、青色、绿色、黄色的统一色阶，记录为 `geometry.json` 中的 `scene.height_color_range_m` 和 `scene.height_color_percentiles`。`geometry/view_i/height.png` 为预测图，评估时额外生成 `height_truth.png`，二者使用相同色阶，超出范围的预测或真值映射至端点，无效像素为黑色。`geometry/dsm.png` 也采用此色阶，原始数值高程与误差计算保持原有精度。
+- 全场景合并各视图的有效预测像素，使用 1%–99% 分位数构建深蓝、青色、绿色、黄色的统一色阶，记录为 `geometry.json` 中的 `scene.height_color_range_m` 和 `scene.height_color_percentiles`。`geometry/view_i/height.png` 为预测图，评估时额外生成 `height_truth.png`，二者使用相同色阶，超出范围的预测或真值映射至端点，无效像素为黑色。`geometry/dsm.png` 也采用此色阶，原始数值高程与误差计算保持原有精度。
+- `geometry/blocks/block_000000/view_i/` 保存各推理块整景融合前的原生 512×512 高程预测图和 `--evaluate` 时对应原图窗口的真值图。每组块合并其多视有效预测像素计算独立 P1–P99 色阶，组内预测及真值共享此范围。`metadata.json` 记录逐视原图行列窗口与色阶，`geometry/blocks/index.json` 汇总全部推理块。未通过校正后足迹检查但已完成神经编码的块也导出其重建高程，标明未参与融合。编码前失败的块在索引记录原因。
 - gaussians/view_i.npz 保存 14 列属性和源像素，定义见 format.json。renders 默认仅保留相对水平面 45° 的四个方位（0°、90°、180°、270°），每张图同时输出 alpha、场景 Up 和排序深度。恢复旧推理目录时，在新渲染成功后清理旧策略生成的 20°、俯视和未请求的卫星渲染文件。`--render-satellites` 额外保留每个原生卫星视角，卫星深度为全局最高 Up 加 1 再减当前 Up，针孔深度为相机 z。卫星指标在真实目标图的有效像素上计算，未覆盖区域计入误差。
 - report.md 供浏览，summary.json、geometry.json 和 calibration.json 供数值分析。XY 与 XYZ 真值由原始 RPC 和 height 反算，无法独立检验原 RPC 的绝对定位精度。
 
@@ -122,7 +123,7 @@ D 的角点总位移不超过 10 px，逆矩阵受模型输出范围约束，本
 
 参数 \(X=(E,N,U)\) 是场景 ENU 米制坐标，计算时转为大地坐标并直接调用原始 RPC。该方式避免局部或全幅 ENU RPC 拟合近似影响亚像素评估。初始物点通过输入 RPC 的共同高度偏置和各观测射线求得，三个物方坐标均自由优化。每条 track 独立使用双精度 Levenberg–Marquardt，0.1 m 中心差分雅可比、最多 40 次迭代，检查投影有效性、奇异值比和收敛状态。所有满足可见性条件的像点都参加普通最小二乘。校正前后统一使用共同求解成功的 tracks 统计，不按残差大小截断。
 
-最终对每个观测保存 \(d_{it}=A_i D_i f_i(\hat X_t)-p_{it}\) 的行、列有符号分量以及 \(e_{it}=\|d_{it}\|_2\)。`calibration_tracks` 目录包括 `truth_tracks.npz`（扰动前固定构建的真值观测）、`observations.csv`（每条 track 和每张可见视图的坐标及误差）、`tracks.csv`（物方坐标、交会状态及每条 track 的统计）、`views.csv`（每视图统计）、`track_view_errors_px.csv`（按 track 和视图展开的前后误差矩阵）和 `summary.json`（全部共同有效观测的 MAE、中位数、RMSE、P90、P95、最大值和支持量）。不可见或无法交会的记录保留空项和状态。原图 `view_<id>_corrected.png` 以真实像素尺度从真值点画向重投影点。额外 `view_<id>_corrected_x10.png` 和 `view_<id>_before_x10.png` 默认放大位移十倍，标注 track 编号与原尺度距离，倍率由 `--track-arrow-scale` 控制。全数据集的 `dataset_track_summary.json` 合并各场景的实际共同观测重新计算分位数。
+最终对每个观测保存 \(d_{it}=A_i D_i f_i(\hat X_t)-p_{it}\) 的行、列有符号分量以及 \(e_{it}=\|d_{it}\|_2\)。`calibration_tracks` 目录包括 `truth_tracks.npz`（扰动前固定构建的真值观测）、`observations.csv`（每条 track 和每张可见视图的坐标及误差）、`tracks.csv`（物方坐标、交会状态及每条 track 的统计）、`views.csv`（每视图统计）、`track_view_errors_px.csv`（按 track 和视图展开的前后误差矩阵）和 `summary.json`（全部共同有效观测的 MAE、中位数、RMSE、P90、P95、最大值和支持量）。不可见或无法交会的记录保留空项和状态。`view_<id>_corrected.png` 的粗箭头从真值像点朝重投影方向绘制，非零向量显示长度至少为箭杆宽度四倍，确保亚像素残差也能辨别方向。额外 `view_<id>_corrected_x10.png` 和 `view_<id>_before_x10.png` 默认先放大位移十倍再应用最小长度，倍率由 `--track-arrow-scale` 控制。原始误差小于 1 px 为绿色，1–3 px 为黄色，大于 3 px 为红色。全部图像取消数字标签；误差及重投影真值仍保存在表格。零误差绘制绿色圈。全数据集的 `dataset_track_summary.json` 合并各场景的实际共同观测重新计算分位数。
 
 在干净相机对照组 `--rpc-perturb-px 0` 中，校正前残差理论上接近零。对于历史上已经在外部施加扰动的数据，使用 `--rpc-perturb-px 0 --track-truth-root` 指向保留相同像素网格和视图 ID 的干净数据集。所有相机共有的绝对定位偏差可能由自由物方交会吸收，因此重投影残差衡量的是像方相容性，绝对精度还需要独立控制点。
 
@@ -151,7 +152,9 @@ python -m scripts.evaluate_full_frame_tracks \
 
 ## 4. 本机验收
 
-最新 8K 可视化验收使用阶段四 U600、五张 2048×2048 图像、32 组窗口和 19,759,258 个高斯。在 RTX 4090 D 上完成全流程耗时 170.2 s，峰值 CUDA 分配约 6384 MiB。四个 45° 方位的 RGB、alpha 和 Up/depth 均为 8192×8192，渲染目录只有这四个方位。独立读取 19,837,645 个预测有效高程像素，P2/P98 为 −22.155865 m 和 −8.914233 m，与报告相同。150 条 tracks 的校正前后 MAE 分别为 3.2284 和 1.5829 px，原始误差数值保持一致。2048 像素原图上的残差箭头为 6 像素彩色线宽并带黑色描边，原尺度和放大尺度均已验证。
+逐块高程与无数字箭头更新在相同真实五视样例上复用了 32 组阶段四窗口缓存，完整生成 128 张预测和 128 张真值块图，尺寸均为 512×512。32 组独立 P1/P99 色阶均不同，独立读取真值源图的 128 个窗口并按记录色阶重新着色，逐像素与导出图一致。全景 19,837,645 个有效预测像素的 P1/P99 为 −22.280492 m 和 −7.835077 m。数值高程 TIFF、逐视几何指标和 tracks 误差统计与之前完全一致。四张 8192×8192 45° 渲染全部成功，缓存复用及重新融合、输出、渲染耗时 164.4 s。2048 像素真值图的彩色箭杆宽 6 px，非零残差最小显示长度为 24 px，亚像素残差方向可辨识。
+
+上一轮 8K 可视化验收使用阶段四 U600、五张 2048×2048 图像、32 组窗口和 19,759,258 个高斯。在 RTX 4090 D 上完成全流程耗时 170.2 s，峰值 CUDA 分配约 6384 MiB。四个 45° 方位的 RGB、alpha 和 Up/depth 均为 8192×8192，渲染目录只有这四个方位。150 条 tracks 的校正前后 MAE 分别为 3.2284 和 1.5829 px。
 
 本次用原阶段四 work_dirs/stage4_4090_512_full_100ep/last.pt 测试推理。另用阶段三 weights/stage3_enu_ray_relative_normal_finetune_100ep/last.pt 直接读取原始内嵌 RPC，给定 h = −22 m，自选参考 3，50 组均完成。阶段三、四的训练短测各完成两次更新，阶段三在第一步后退出再从游标 1 恢复到第二步，阶段四重新启动后恢复到已完成的游标 2。短测只验证训练链路，尚未证明重新训练后的泛化收益。
 

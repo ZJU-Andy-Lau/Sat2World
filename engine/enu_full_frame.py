@@ -8,8 +8,8 @@ from PIL import Image
 import rasterio
 import torch
 
-from dataset.io import read_height_tif, read_image_tif
-from engine.height_visualization import HEIGHT_PERCENTILES, height_image, height_percentile_range
+from dataset.io import height_tif_handles, read_height_tif, read_image_tif
+from engine.height_visualization import HEIGHT_PERCENTILES, height_image, height_percentile_range, height_range
 from geometry.enu_scene_calibration import calibrate
 from geometry.enu_mosaic import check_views, merge_windows
 from geometry.phase1_geometry import ecef, unproject
@@ -71,6 +71,42 @@ def truth_metrics(view, frame, xyz, mask, heights, device):
     return dict(xyz_evaluated=len(diff), xy_mae_m=float(diff[:, :2].norm(dim=1).mean()),
                 xyz_mae_m=float(diff.norm(dim=1).mean()), up_mae_m=float(diff[:, 2].abs().mean()),
                 xyz_p95_m=float(diff.norm(dim=1).quantile(.95)))
+
+
+def export_window_heights(root, group, xyz, valid, frame, views, *, evaluate, open_height):
+    """Visualize the real unfused reconstruction in the original window pixel grids."""
+    name = f"block_{group['cache'].removesuffix('.pt')}"
+    directory = root/name
+    directory.mkdir(parents=True, exist_ok=True)
+    good = valid.bool() & xyz.isfinite().all(-1)
+    heights = torch.full(good.shape, float("nan"), dtype=torch.float32)
+    if good.any():
+        points = xyz[good]
+        heights[good] = torch.cat([frame.to_geodetic(chunk)[:, 2].float() for chunk in points.split(262144)])
+    heights = heights.numpy()
+    good = np.isfinite(heights)
+    limits = height_range(heights, good)
+    rows = []
+    for j, (i, win) in enumerate(zip(group["ids"], group["windows"], strict=True)):
+        view_dir = directory/f"view_{i}"
+        view_dir.mkdir(exist_ok=True)
+        height_image(heights[j], good[j], limits).save(view_dir/"height.png")
+        row = dict(view_id=i, window_rc_hw=list(win), prediction_valid_pixels=int(good[j].sum()),
+                   prediction=f"view_{i}/height.png")
+        if evaluate:
+            path = views[i].height_path
+            truth, truth_valid = read_height_tif(path, window=tuple(win), raster=open_height(path))
+            truth, truth_valid = truth[0].numpy(), truth_valid[0].bool().numpy()
+            if truth.shape != heights[j].shape:
+                raise ValueError(f"truth height shape differs from {name} view {i}")
+            height_image(truth, truth_valid, limits).save(view_dir/"height_truth.png")
+            row.update(truth=f"view_{i}/height_truth.png", truth_valid_pixels=int(truth_valid.sum()))
+        rows.append(row)
+    record = dict(block_id=name, directory=name, included_in_fusion="failure" not in group,
+                  status="rejected" if "failure" in group else "fused", failure=group.get("failure"),
+                  height_color_range_m=limits, height_color_percentiles=HEIGHT_PERCENTILES, views=rows)
+    atomic_json(directory/"metadata.json", record)
+    return record
 
 
 def export_geometry(out, work, views, frame, args, device, *, truth_views=None):
@@ -284,7 +320,31 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
         track_metrics = evaluate_calibration_tracks(all_views, truth_frame or frame, corrections, out/"calibration_tracks", args,
                                                     truth_views=truth_views, tracks=truth_tracks)
     usable = [g for g in groups if "failure" not in g]
-    work = merge_windows(model, cfg, kind == "gaussians", usable, views, corrections, frame, device, precision, out/"cache")
+    block_root = out/"geometry"/"blocks"
+    block_root.mkdir(parents=True, exist_ok=True)
+    block_records = {}
+    with height_tif_handles() as open_height:
+        def export_window(group, xyz, valid):
+            record = export_window_heights(block_root, group, xyz, valid, frame, truth_views or views,
+                                           evaluate=args.evaluate, open_height=open_height)
+            block_records[record["block_id"]] = record
+
+        work = merge_windows(model, cfg, kind == "gaussians", usable, views, corrections, frame, device, precision,
+                             out/"cache", export_window=export_window)
+    block_rows = []
+    for index, group in enumerate(groups):
+        name = f"block_{index:06d}"
+        row = block_records.get(name)
+        if row is None:
+            if "cache" in group:
+                raise RuntimeError(f"missing height export for encoded {name}")
+            row = dict(block_id=name, status="not_encoded", included_in_fusion=False, failure=group.get("failure"),
+                       views=[dict(view_id=i, window_rc_hw=list(win))
+                              for i, win in zip(group["ids"], group["windows"], strict=True)])
+        block_rows.append(row)
+    block_summary = dict(planned=len(groups), exported=len(block_records), index="geometry/blocks/index.json")
+    atomic_json(block_root/"index.json", {**block_summary, "height_color_percentiles": HEIGHT_PERCENTILES,
+                                          "blocks": block_rows})
     (out/"windows.jsonl").write_text("".join(json.dumps(g)+"\n" for g in groups))
     usable = [g for g in usable if "failure" not in g]
     if not usable:
@@ -292,6 +352,7 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
     check_views(work, rpcs, corrections, device)
     reports, scene = export_geometry(out, work, views, frame, args, device, truth_views=truth_views)
     summary = dict(views=reports, scene=scene, groups=len(usable), failed=len(groups)-len(usable),
+                   block_height_visualization=block_summary,
                    min_iou=min(g["iou"] for g in usable), min_corrected_iou=min(g["corrected_iou"] for g in usable),
                    calibration=dict(requested=getattr(args, "correction_requested", args.correction),
                                     method=args.correction, applied_views=applied,
@@ -331,7 +392,9 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
                      f"{scores} | [预测](geometry/view_{i}/height.png){truth_link} |")
     if scene["height_color_range_m"] is not None:
         lo, hi = scene["height_color_range_m"]
-        lines += ["", f"全场景预测高程 P2–P98 色阶范围为 {lo:.3f} 至 {hi:.3f} m，真值图使用同一色阶。"]
+        lines += ["", f"全场景预测高程 P1–P99 色阶范围为 {lo:.3f} 至 {hi:.3f} m，真值图使用同一色阶。"]
+    lines += ["", f"逐块高程已导出 {block_summary['exported']}/{block_summary['planned']} 组，块内共用预测色阶。",
+              "[推理块高程索引](geometry/blocks/index.json)"]
     if scene["confirmed_points"]:
         lines += ["", "[整景点云](geometry/cloud_enu.ply) · [DSM](geometry/dsm.png)"]
     if track_metrics is not None:

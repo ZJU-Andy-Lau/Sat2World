@@ -36,7 +36,7 @@ def feather(window, hw, device):
     return axis(window[0], hw[0])[:, None]*axis(window[1], hw[1])[None, :]
 
 
-def window_predictions(model, cfg, gaussian, saved, group, corrections, scene, device, precision):
+def window_predictions(model, cfg, gaussian, saved, group, corrections, scene, device, precision, *, include_attributes=True):
     geometry = model.geometry if gaussian else model
     matrices = torch.stack([restrict(torch.from_numpy(corrections[i]), win)
                             for i, win in zip(group["ids"], group["windows"])]).to(device)
@@ -67,7 +67,7 @@ def window_predictions(model, cfg, gaussian, saved, group, corrections, scene, d
     rotation, shift = frame_transform(ENUFrame.at(group["origin"]), scene)
     rotation, shift = rotation.to(full["points"]), shift.to(full["points"])
     attrs = None
-    if gaussian:
+    if gaussian and include_attributes:
         # Use every valid native pixel for current multiview heads. Do density compensation
         # once, after deduplication. Older low-resolution heads keep their native lattice.
         side = SIZE if model.multiview_decoder is not None else up.shape[-1]
@@ -107,7 +107,7 @@ def corrected_overlap(cameras, group, corrections):
     return footprint_iou(shapes)
 
 
-def merge_windows(model, cfg, gaussian, groups, views, corrections, frame, device, precision, cache):
+def merge_windows(model, cfg, gaussian, groups, views, corrections, frame, device, precision, cache, *, export_window=None):
     # Two-pass bounded-influence fusion. The best interior prediction anchors the
     # surface layer so opposing sides of a roof step never average into midair.
     work = {}
@@ -127,6 +127,12 @@ def merge_windows(model, cfg, gaussian, groups, views, corrections, frame, devic
                 raise UnusableCrop("corrected footprint below threshold")
         except UnusableCrop as error:
             g["failure"] = str(error)
+            if export_window is not None:
+                # The neural window exists even if its corrected footprint
+                # cannot enter the mosaic. Export its geometry for diagnosis.
+                xyz, _, valid, _ = window_predictions(model, cfg, gaussian, saved, g, corrections, frame,
+                                                      device, precision, include_attributes=False)
+                export_window(g, xyz.cpu(), valid.cpu())
             continue
         multiplicity.update((i, tuple(win)) for i, win in zip(g["ids"], g["windows"]))
         xyz, ray, valid, attrs = window_predictions(model, cfg, gaussian, saved, g, corrections, frame, device, precision)
@@ -151,6 +157,8 @@ def merge_windows(model, cfg, gaussian, groups, views, corrections, frame, devic
             continue
         path = cache/(g["cache"]+".points")
         xyz, ray, valid = torch.load(path, weights_only=True)
+        if export_window is not None:
+            export_window(g, xyz, valid)
         for j, (i, win) in enumerate(zip(g["ids"], g["windows"])):
             r, c, h, w = win
             sl = np.s_[r:r+h, c:c+w]

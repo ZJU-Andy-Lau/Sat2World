@@ -198,8 +198,8 @@ def test_full_frame_elevation_uses_shared_prediction_range(tmp_path, monkeypatch
     work[1]["xyz"][0, 2, 2] = 1000.
     pooled = np.concatenate([v["xyz"][..., 2][v["valid"]] for v in work.values()])
     _, scene = full.export_geometry(tmp_path, work, views, frame, SimpleNamespace(evaluate=True), "cpu")
-    np.testing.assert_allclose(scene["height_color_range_m"], np.percentile(pooled, [2, 98]))
-    assert scene["height_color_range_m"] == (0., 10.) and scene["height_color_percentiles"] == (2, 98)
+    np.testing.assert_allclose(scene["height_color_range_m"], np.percentile(pooled, [1, 99]))
+    assert scene["height_color_range_m"] == (0., 10.) and scene["height_color_percentiles"] == (1, 99)
     directory = tmp_path/"geometry"
     pred = [np.array(Image.open(directory/f"view_{i}"/"height.png")) for i in views]
     gt = [np.array(Image.open(directory/f"view_{i}"/"height_truth.png")) for i in views]
@@ -212,8 +212,47 @@ def test_full_frame_elevation_uses_shared_prediction_range(tmp_path, monkeypatch
     np.testing.assert_array_equal(gt[0][0, 2], [255, 236, 45])
     assert height_range(np.array([np.nan]), [True]) is None
     values = np.arange(101, dtype=float)
-    assert height_range(values, np.ones_like(values, bool)) == (2., 98.)
+    assert height_range(values, np.ones_like(values, bool)) == (1., 99.)
     assert np.array(height_image(np.full((2, 2), 5.), np.ones((2, 2)), (5., 5.))).any()
+
+
+def test_window_elevation_uses_unfused_predictions_and_source_crop(tmp_path):
+    from PIL import Image
+    from engine import enu_full_frame as full
+    from engine.height_visualization import height_image
+
+    root = tmp_path/"blocks"
+    frame = SimpleNamespace(to_geodetic=lambda xyz: xyz)
+    views = {}
+    truth = np.arange(32*32, dtype=np.float32).reshape(32, 32)
+    for i in (4, 17):
+        path = tmp_path/f"truth_{i}.tif"
+        full.write_map(path, truth + i)
+        views[i] = SimpleNamespace(height_path=path)
+    group = dict(cache="000007.pt", ids=[4, 17], windows=[(1, 2, 12, 12), (10, 11, 12, 12)])
+    xyz = torch.zeros(2, 12, 12, 3)
+    xyz[0, ..., 2] = torch.arange(144).reshape(12, 12)
+    xyz[1, ..., 2] = xyz[0, ..., 2]+30.
+    valid = torch.ones(2, 12, 12, dtype=torch.bool)
+    valid[0, 0, 0] = False
+    xyz[0, 0, 0, 2] = -9999.
+    record = full.export_window_heights(root, group, xyz, valid, frame, views, evaluate=True, open_height=lambda _: None)
+    bounds = np.percentile(xyz[..., 2][valid].numpy(), (1, 99))
+    np.testing.assert_allclose(record["height_color_range_m"], bounds)
+    assert record["height_color_percentiles"] == (1, 99) and record["included_in_fusion"]
+    for j, row in enumerate(record["views"]):
+        r, c, h, w = row["window_rc_hw"]
+        directory = root/record["directory"]
+        expected = height_image(truth[r:r+h, c:c+w]+row["view_id"], np.ones((h,w), bool), bounds)
+        np.testing.assert_array_equal(np.asarray(Image.open(directory/row["truth"])), np.asarray(expected))
+        predicted = height_image(xyz[j, ..., 2], valid[j], bounds)
+        np.testing.assert_array_equal(np.asarray(Image.open(directory/row["prediction"])), np.asarray(predicted))
+    group["cache"] = "000008.pt"
+    group["failure"] = "corrected footprint below threshold"
+    xyz[..., 2] += 1000.
+    other = full.export_window_heights(root, group, xyz, valid, frame, views, evaluate=False, open_height=lambda _: None)
+    np.testing.assert_allclose(other["height_color_range_m"], bounds+1000.)
+    assert other["status"] == "rejected" and not other["included_in_fusion"]
 
 
 def test_full_frame_default_render_policy(tmp_path, monkeypatch):
@@ -329,3 +368,33 @@ def test_duplicate_fusion_and_opacity(tmp_path, monkeypatch):
                                                 opacity_reference_budget=96000), tmp_path, "cpu"))
     assert len(fields[0]) == 20
     torch.testing.assert_close(fields[0], fields[1])
+
+
+def test_window_export_includes_rejected_prediction_without_fusing_it(tmp_path, monkeypatch):
+    from geometry import enu_mosaic as mosaic
+
+    groups = [dict(ids=[0], windows=[(0, 0, 512, 512)], cache=f"{i:06d}.pt") for i in range(3)]
+    for g in groups:
+        torch.save({"cameras": []}, tmp_path/g["cache"])
+
+    def predict(model, cfg, gaussian, saved, group, *args, include_attributes=True):
+        i = int(group["cache"].split(".")[0])
+        assert include_attributes == (i != 2)
+        xyz = torch.zeros(1, 512, 512, 3)
+        xyz[..., 2] = (1., 1.5, 20.)[i]
+        valid = torch.zeros(1, 512, 512, dtype=torch.bool)
+        valid[0, 200, 200] = True
+        return xyz, xyz, valid, None
+
+    monkeypatch.setattr(mosaic, "window_predictions", predict)
+    monkeypatch.setattr(mosaic, "corrected_overlap", lambda cameras, group, _: .7 if group is groups[2] else 1.)
+    exported = {}
+
+    def export(group, xyz, valid):
+        exported[group["cache"]] = (float(xyz[..., 2][valid][0]), "failure" in group)
+
+    work = mosaic.merge_windows(None, {"data": {"min_footprint_iou": .8}}, False, groups,
+                                {0: SimpleNamespace(full_hw=(512, 512))}, {}, None, "cpu", None, tmp_path,
+                                export_window=export)
+    assert exported == {"000000.pt": (1., False), "000001.pt": (1.5, False), "000002.pt": (20., True)}
+    assert 1. <= work[0]["xyz"][200, 200, 2] <= 1.5
