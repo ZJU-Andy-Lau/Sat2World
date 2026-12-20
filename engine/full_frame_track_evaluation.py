@@ -127,25 +127,34 @@ def pooled_track_statistics(scene_outputs):
 def _arrows(rgb, truth, projected, track_ids, path, scale):
     image = rgb.copy()
     factor = 16
+    # At 2048 px the colored shaft is 6 px wide; keep it readable when the
+    # full native image is scaled down for viewing. The dark outline provides
+    # contrast over bright rooftops as well as dark terrain.
+    width = max(4, min(12, round(max(image.shape[:2]) * .003)))
+    outline = width + max(2, width // 2)
+    font_scale = max(.45, .55 * width / 6)
+    text_width = max(1, round(width / 3))
 
     def pixel(rc):
         return tuple(np.rint(np.clip(rc[::-1] * factor, -1e8, 1e8)).astype(int))
 
     for track_id, point, estimate in zip(track_ids, truth, projected, strict=True):
         start = pixel(point)
+        cv2.circle(image, start, width*factor, (0, 0, 0), text_width+2, cv2.LINE_AA, 4)
+        cv2.circle(image, start, width*factor, (255, 255, 255), text_width, cv2.LINE_AA, 4)
         if np.isfinite(estimate).all():
             error = float(np.linalg.norm(estimate-point))
             end = pixel(point + scale*(estimate-point))
             color = (60, 235, 90) if error <= 1 else (255, 180, 25) if error <= 3 else (255, 55, 75)
-            cv2.arrowedLine(image, start, end, color, 2, cv2.LINE_AA, 4, .22)
+            cv2.arrowedLine(image, start, end, (0, 0, 0), outline, cv2.LINE_AA, 4, .25)
+            cv2.arrowedLine(image, start, end, color, width, cv2.LINE_AA, 4, .25)
             caption = f"{track_id}:{error:.1f}"
         else:
             color, caption = (255, 55, 75), f"{track_id}:NA"
-        cv2.circle(image, start, 2*factor, (255, 255, 255), 1, cv2.LINE_AA, 4)
         if scale > 1:
-            pos = tuple(np.rint(point[::-1] + (4, -4)).astype(int))
-            cv2.putText(image, caption, pos, cv2.FONT_HERSHEY_SIMPLEX, .35, (0, 0, 0), 2, cv2.LINE_AA)
-            cv2.putText(image, caption, pos, cv2.FONT_HERSHEY_SIMPLEX, .35, color, 1, cv2.LINE_AA)
+            pos = tuple(np.rint(point[::-1] + (width+3, -width-3)).astype(int))
+            cv2.putText(image, caption, pos, cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), text_width+3, cv2.LINE_AA)
+            cv2.putText(image, caption, pos, cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, text_width, cv2.LINE_AA)
     Image.fromarray(image).save(path)
 
 
@@ -279,7 +288,7 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args, *, trut
     lines += ["", f"整体 MAE 从 {fmt(summary['overall']['before']['mean_px'])} px 变化到 "
                     f"{fmt(summary['overall']['after']['mean_px'])} px。", "",
               "[观测明细](observations.csv) · [每条 track](tracks.csv) · [每视图](views.csv) · [误差矩阵](track_view_errors_px.csv)",
-              "", "箭头从真值像点指向重投影像点，白圈为真值位置。绿色 ≤1 px，橙色 ≤3 px，红色 >3 px。"]
+              "", "箭头从真值像点指向重投影像点，白圈为真值位置。粗箭头与黑色描边提高可见性。绿色 ≤1 px，橙色 ≤3 px，红色 >3 px。"]
     if args.track_arrow_scale > 1:
         lines.append(f"文件名带 x{args.track_arrow_scale:g} 的图像将箭头位移放大相应倍数，标注 track 编号及原尺度误差。")
     if same_rpc:

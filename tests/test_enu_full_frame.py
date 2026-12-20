@@ -194,8 +194,12 @@ def test_full_frame_elevation_uses_shared_prediction_range(tmp_path, monkeypatch
         empty = np.zeros((12, 15), np.float32)
         work[i] = dict(xyz=xyz, valid=valid, hits=empty, conflicts=empty, count=empty,
                        reprojection=empty, spread=empty)
+    work[0]["xyz"][0, 0, 2] = -1000.
+    work[1]["xyz"][0, 2, 2] = 1000.
+    pooled = np.concatenate([v["xyz"][..., 2][v["valid"]] for v in work.values()])
     _, scene = full.export_geometry(tmp_path, work, views, frame, SimpleNamespace(evaluate=True), "cpu")
-    assert scene["height_color_range_m"] == (0., 10.)
+    np.testing.assert_allclose(scene["height_color_range_m"], np.percentile(pooled, [2, 98]))
+    assert scene["height_color_range_m"] == (0., 10.) and scene["height_color_percentiles"] == (2, 98)
     directory = tmp_path/"geometry"
     pred = [np.array(Image.open(directory/f"view_{i}"/"height.png")) for i in views]
     gt = [np.array(Image.open(directory/f"view_{i}"/"height_truth.png")) for i in views]
@@ -207,7 +211,46 @@ def test_full_frame_elevation_uses_shared_prediction_range(tmp_path, monkeypatch
     np.testing.assert_array_equal(gt[0][0, 0], [8, 25, 100])
     np.testing.assert_array_equal(gt[0][0, 2], [255, 236, 45])
     assert height_range(np.array([np.nan]), [True]) is None
+    values = np.arange(101, dtype=float)
+    assert height_range(values, np.ones_like(values, bool)) == (2., 98.)
     assert np.array(height_image(np.full((2, 2), 5.), np.ones((2, 2)), (5., 5.))).any()
+
+
+def test_full_frame_default_render_policy(tmp_path, monkeypatch):
+    import sys
+    from engine import enu_full_frame as full
+    from render import full_frame_gaussians as renderer
+    from scripts.infer_full_frame import parse_args
+
+    base = ["infer", "--input", "data", "--scene-id", "1", "--output", str(tmp_path),
+            "--checkpoint", "model.pt", "--height-m", "0"]
+    monkeypatch.setattr(sys, "argv", base)
+    args = parse_args()
+    assert args.low_side == 8192 and not args.render_satellites
+    monkeypatch.setattr(sys, "argv", base+["--low-side", "32", "--render-satellites"])
+    assert parse_args().render_satellites
+    args.low_side = 32
+    calls = []
+
+    def render(field, camera, hw, tile):
+        calls.append((hw, tile))
+        return np.ones((*hw, 6), dtype=np.float32)
+
+    monkeypatch.setattr(renderer, "render_scene", render)
+    for name in ("e20_a0", "e90_a0", "satellite_1"):
+        directory = tmp_path/"renders"/name
+        directory.mkdir(parents=True)
+        (directory/"rgb.png").touch()
+    (tmp_path/"renders"/"satellite_1"/"notes.txt").write_text("user notes")
+    field = torch.tensor([[0., 0., 0.], [1., 2., 3.]])
+    result = full.render_all(tmp_path, field, {1: object()}, {}, {}, args)
+    assert list(result) == ["e45_a0", "e45_a90", "e45_a180", "e45_a270"]
+    assert all(row["resolution_hw"] == [32, 32] and row["elevation_deg"] == 45 for row in result.values())
+    assert calls == [((32, 32), args.render_tile)] * 4
+    assert not (tmp_path/"renders"/"e20_a0").exists()
+    assert not (tmp_path/"renders"/"e90_a0").exists()
+    assert not (tmp_path/"renders"/"satellite_1"/"rgb.png").exists()
+    assert (tmp_path/"renders"/"satellite_1"/"notes.txt").is_file()
 
 
 def test_duplicate_and_outlier_influence():

@@ -30,7 +30,7 @@ CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=2 python -m scripts.infer_full_frame \
   --output ./work_dirs/jax_full_inference --resume
 ```
 
-传入含高斯头的阶段四 checkpoint 时自动进行整景高斯融合、原生卫星和低视角渲染。此时可附加 `--export-ply`，导出标准高斯 PLY。默认输出每视图的 Gaussian NPZ。V100 单卡使用 FP16，A100 和 RTX 4090 等支持 BF16 的卡使用 BF16。`--batch-size 1` 限制每次神经编码的窗口数。幅面和视图数量仍决定整景融合、投影的显存和主存需求。`--resume` 复用已完成的神经窗口预测并重新融合、评分。
+传入含高斯头的阶段四 checkpoint 时自动进行整景高斯融合和四个方向的 45° 低视角渲染。需要原生卫星视角渲染和相应影像指标时附加 `--render-satellites`，需要标准高斯 PLY 时附加 `--export-ply`。默认输出每视图的 Gaussian NPZ。V100 单卡使用 FP16，A100 和 RTX 4090 等支持 BF16 的卡使用 BF16。`--batch-size 1` 限制每次神经编码的窗口数。幅面和视图数量仍决定整景融合、投影的显存和主存需求。`--resume` 复用已完成的神经窗口预测并重新融合、评分。
 
 本测试中的 `reference-p20` 以参考图的局部真值高程分位数作为高程先验。已有独立高程基准时使用 `--height-m` 或 `--height-dsm` 替代。`--evaluate` 默认以输入数据集的 RPC 为干净真值，先构建 tracks，再对输入相机加扰动。全幅 XY/XYZ 真值从干净 RPC 和椭球高反投影得到，原始 XYZ 的局部 X/Y 坐标系保存在原文件中，转换清单可用于后续独立配准评估。
 
@@ -62,7 +62,7 @@ python -m scripts.infer_full_frame \
 - 传入阶段三权重时仅生成几何，省去 `--export-ply`。阶段四自动输出整景高斯分片和渲染，`--export-ply` 额外生成标准 3DGS PLY。冻结 Ω 权重默认位于 weights/vggt_omega_1b_512.pt，程序核对其 SHA256 和 Ω 版本。
 - 不给 `--reference-view` 时按合格位置比例、可用视图数、最低 IoU 选固定参考。默认 `--overlap 0.25`，边缘锚定，窗口均匀分布。`--source-views 4` 是每组上限，允许降到三视。默认每位置最多两种互补组合，最多 32 组补窗。用 `--groups-per-window`、`--max-supplements` 控制。输入和回写后的地面足迹均须满足 checkpoint 的 IoU 门槛。
 - `--holdout 0` 从布窗、估计和融合前排除 view_0。其输入 RPC 用于渲染，启用测试扰动时该 RPC 也受到同样的采样协议，RGB 只作渲染对照。每折用独立输出目录。早期干净相机留一实验使用 `--holdout 0 --max-supplements 0 --correction identity --rpc-perturb-px 0`。
-- 默认 `--batch-size 2` 只把相同视数的窗口组一起编码。默认 `--render-tile 512` 控制目标画布分块，虚拟视图边长 `--low-side 1024`。默认 DSM 网格 `--dsm-resolution 0.5`，单位为米。
+- 默认 `--batch-size 2` 只把相同视数的窗口组一起编码。默认 `--render-tile 512` 控制目标画布分块，虚拟视图边长 `--low-side 8192`，四个方位均直接按 8192×8192 光栅化，分块结果汇集到 CPU 画布以控制显存。可以显式设定其他正整数分辨率。添加 `--render-satellites` 可额外生成原生卫星视角及 PSNR、SSIM 等指标。默认 DSM 网格 `--dsm-resolution 0.5`，单位为米。
 - `--encode-only` 到神经网络输出为止。中断后在原命令加 `--resume`，若之前仅编码，去掉 `--encode-only`。程序校验文件路径、大小和修改时间、RPC 文本、精度与布窗签名，重用已原子写入的窗口预测。校正、融合、渲染重新计算。独立实验请使用不同输出目录。
 - 目前需要 CUDA。窗口编码和投影分批执行，主存保留各视图完整栅格，显存保留合并后的高斯和当前相机投影。降低 render-tile 只能减少部分峰值。在更大幅面上应预估主存、显存和磁盘，不能据 2048 样例推断可容纳任意幅面。整景 RPC 拟合不通过会停止，避免用未验证的近似投影。
 
@@ -98,8 +98,8 @@ D 的角点总位移不超过 10 px，逆矩阵受模型输出范围约束，本
 - `--evaluate` 时，`--correction auto` 默认直接应用模型的 hybrid 全幅拟合，以便评价模型自身预测能力，避免独立光学验收门槛将预测全部回退为单位阵。显式 `--correction hybrid` 等价。无 `--evaluate` 时的 auto 以及显式 `--correction verified` 使用独立 SIFT 三视轨迹，两视交会后预测剩余一视。至少 24 条有效观测、覆盖 4 个空间格，中位数至少改善 0.2 px 且改善 10%，P90 恶化不超过 0.1 px，再做多相机联合复核。证据不足或联合复核失败会保留输入相机。参考相机和留出相机始终保留输入投影。`calibration.json` 记录实际矩阵、最大应用位移和回退原因；报告列出有效校正视图数量，`identity_only` 表示没有实际应用非单位矩阵。旧有推理可用原扰动参数和 `--resume --correction hybrid` 复用模型窗口缓存，重新拟合并评估。
 - 统一校正回写到各自的窗坐标，复用解码的 Up 与 XY 偏移做一次反投影，经 ECEF 转至场景 ENU。融合以窗内权重最大的有效点作锚，偏差大于等于 2 m 的点权重为零。跨视支持要求往返误差不超过 3 px、空间距离不超过 2 m。潜在遮挡单独处理。高斯按同源像素去重，旋转四元数，按局部视图密度补偿光学厚度。
 - geometry/view_i 下有椭球高、场景 ENU 点图和支持栅格。support.tif 六个波段为有效标记、融合贡献数、跨视支持数、冲突数、相对锚点的加权 RMS 距离及自身回投误差。geometry 下有场景 ENU 彩色点云和 UTM DSM，DSM 取有跨视支持且支持票不低于冲突票的点中各网格最高高程，同时输出计数。高程单位均为米，未覆盖区域为 NoData。
-- 全场景使用有效预测高程的最小值和最大值构建深蓝、青色、绿色、黄色的统一色阶，记录为 `geometry.json` 中的 `scene.height_color_range_m`。`geometry/view_i/height.png` 为预测图，评估时额外生成 `height_truth.png`，二者使用相同色阶，超出范围的真值映射至端点，无效像素为黑色。`geometry/dsm.png` 也采用此色阶。
-- gaussians/view_i.npz 保存 14 列属性和源像素，定义见 format.json。renders 下包括每个原生卫星视角、相对水平面 20° 和 45° 各四个方向及一个俯视图。每张图同时输出 alpha、场景 Up 和排序深度。卫星深度为全局最高 Up 加 1 再减当前 Up，针孔深度为相机 z。只在真实目标图的有效像素上计算渲染指标，未覆盖区域计入误差。
+- 全场景合并各视图的有效预测像素，使用 2%–98% 分位数构建深蓝、青色、绿色、黄色的统一色阶，记录为 `geometry.json` 中的 `scene.height_color_range_m` 和 `scene.height_color_percentiles`。`geometry/view_i/height.png` 为预测图，评估时额外生成 `height_truth.png`，二者使用相同色阶，超出范围的预测或真值映射至端点，无效像素为黑色。`geometry/dsm.png` 也采用此色阶，原始数值高程与误差计算保持原有精度。
+- gaussians/view_i.npz 保存 14 列属性和源像素，定义见 format.json。renders 默认仅保留相对水平面 45° 的四个方位（0°、90°、180°、270°），每张图同时输出 alpha、场景 Up 和排序深度。恢复旧推理目录时，在新渲染成功后清理旧策略生成的 20°、俯视和未请求的卫星渲染文件。`--render-satellites` 额外保留每个原生卫星视角，卫星深度为全局最高 Up 加 1 再减当前 Up，针孔深度为相机 z。卫星指标在真实目标图的有效像素上计算，未覆盖区域计入误差。
 - report.md 供浏览，summary.json、geometry.json 和 calibration.json 供数值分析。XY 与 XYZ 真值由原始 RPC 和 height 反算，无法独立检验原 RPC 的绝对定位精度。
 
 ### 几何校正的多视 tracks 评估
@@ -150,6 +150,8 @@ python -m scripts.evaluate_full_frame_tracks \
 在无人工扰动的同源 RPC 上，模型校正后误差由 0.000242 px 变化至 0.4323 px。该样例说明独立真值与同源 RPC 评估的不同判读条件，不能据单场景推断全测试集的校正精度。
 
 ## 4. 本机验收
+
+最新 8K 可视化验收使用阶段四 U600、五张 2048×2048 图像、32 组窗口和 19,759,258 个高斯。在 RTX 4090 D 上完成全流程耗时 170.2 s，峰值 CUDA 分配约 6384 MiB。四个 45° 方位的 RGB、alpha 和 Up/depth 均为 8192×8192，渲染目录只有这四个方位。独立读取 19,837,645 个预测有效高程像素，P2/P98 为 −22.155865 m 和 −8.914233 m，与报告相同。150 条 tracks 的校正前后 MAE 分别为 3.2284 和 1.5829 px，原始误差数值保持一致。2048 像素原图上的残差箭头为 6 像素彩色线宽并带黑色描边，原尺度和放大尺度均已验证。
 
 本次用原阶段四 work_dirs/stage4_4090_512_full_100ep/last.pt 测试推理。另用阶段三 weights/stage3_enu_ray_relative_normal_finetune_100ep/last.pt 直接读取原始内嵌 RPC，给定 h = −22 m，自选参考 3，50 组均完成。阶段三、四的训练短测各完成两次更新，阶段三在第一步后退出再从游标 1 恢复到第二步，阶段四重新启动后恢复到已完成的游标 2。短测只验证训练链路，尚未证明重新训练后的泛化收益。
 

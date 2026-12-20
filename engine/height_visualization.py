@@ -8,15 +8,19 @@ _STOPS = np.array([[8, 25, 100], [0, 110, 195], [0, 185, 190],
                    [83, 193, 65], [255, 236, 45]], dtype=np.float64)
 _LUT = np.stack([np.interp(np.linspace(0, 1, 256), np.linspace(0, 1, len(_STOPS)), channel)
                  for channel in _STOPS.T], axis=-1).round().astype(np.uint8)
+HEIGHT_PERCENTILES = (2, 98)
+
+
+def height_percentile_range(finite_values, *, overwrite_input=False):
+    if not len(finite_values):
+        return None
+    return tuple(map(float, np.percentile(finite_values, HEIGHT_PERCENTILES, overwrite_input=overwrite_input)))
 
 
 def height_range(values, valid):
     values = np.asarray(values)
     good = np.asarray(valid, dtype=bool) & np.isfinite(values)
-    if not good.any():
-        return None
-    z = values[good]
-    return float(z.min()), float(z.max())
+    return height_percentile_range(values[good], overwrite_input=True)
 
 
 def height_image(values, valid, limits):

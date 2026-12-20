@@ -158,6 +158,24 @@ def test_report_uses_one_shared_track_set_and_exports_every_view(scene, tmp_path
     assert unchanged["overall"]["before"] == unchanged["overall"]["after"]
 
 
+def test_residual_arrow_has_visible_shaft_and_outline(tmp_path):
+    from engine.full_frame_track_evaluation import _arrows
+
+    image = np.full((2048, 2048, 3), 180, dtype=np.uint8)
+    truth = np.array([[1000., 1000.]])
+    projected = np.array([[1000., 1005.]])
+    path = tmp_path/"residual.png"
+    _arrows(image, truth, projected, [0], path, 10.)
+    with Image.open(path) as saved:
+        assert saved.size == (2048, 2048)
+        rgb = np.asarray(saved)
+    shaft = rgb[990:1011, 1025]
+    assert (shaft == (255, 55, 75)).all(-1).sum() >= 6
+    assert (shaft == (0, 0, 0)).all(-1).any()
+    np.testing.assert_array_equal(rgb[1000, 1050], (255, 55, 75))
+    np.testing.assert_array_equal(rgb[1000, 1062], (180, 180, 180))
+
+
 def test_truth_tracks_are_saved_before_noise_and_reused(scene, tmp_path, monkeypatch):
     from engine import full_frame_track_evaluation as evaluation
 

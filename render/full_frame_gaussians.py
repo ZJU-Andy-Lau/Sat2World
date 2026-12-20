@@ -52,7 +52,9 @@ def render_scene(field, camera, hw, tile):
         raise ValueError("no visible Gaussians in scene camera")
     xy, r = projected[:, :2], projected[:, 5:6]
     lo, hi = xy-r, xy+r
-    image = field.new_zeros((height, width, 6))
+    # A large square output can consume gigabytes by itself. Keep the final
+    # canvas on CPU and transfer completed tiles while retaining splats on GPU.
+    image = torch.zeros((height, width, 6), dtype=field.dtype, device="cpu")
     for top in range(0, height, tile):
         for left in range(0, width, tile):
             h, w = min(tile, height-top), min(tile, width-left)
@@ -70,5 +72,5 @@ def render_scene(field, camera, hw, tile):
             rgbud, alpha = rasterize_to_pixels(centers, data[None, :, 2:5].contiguous(),
                                                colors, data[None, :, 7].contiguous(), w, h, 16, offsets, ids)
             rgbud[..., 3:] /= alpha.clamp_min(1e-6)
-            image[top:top+h, left:left+w] = torch.cat((rgbud, alpha), -1)[0]
-    return image.cpu().numpy()
+            image[top:top+h, left:left+w] = torch.cat((rgbud, alpha), -1)[0].cpu()
+    return image.numpy()

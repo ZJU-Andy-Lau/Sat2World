@@ -9,7 +9,7 @@ import rasterio
 import torch
 
 from dataset.io import read_height_tif, read_image_tif
-from engine.height_visualization import height_image, height_range
+from engine.height_visualization import HEIGHT_PERCENTILES, height_image, height_percentile_range
 from geometry.enu_scene_calibration import calibrate
 from geometry.enu_mosaic import check_views, merge_windows
 from geometry.phase1_geometry import ecef, unproject
@@ -27,7 +27,11 @@ def write_map(path, image, **geo):
 
 
 def preview(path, arr):
-    Image.fromarray(np.clip(np.nan_to_num(arr)*255+.5, 0, 255).astype(np.uint8)).save(path)
+    image = np.empty(arr.shape, dtype=np.uint8)
+    for start in range(0, len(arr), 256):
+        chunk = arr[start:start+256]
+        image[start:start+256] = np.clip(np.nan_to_num(chunk)*255+.5, 0, 255).astype(np.uint8)
+    Image.fromarray(image).save(path)
 
 
 def ply(path, points, rgb):
@@ -77,7 +81,10 @@ def export_geometry(out, work, views, frame, args, device, *, truth_views=None):
     epsg = (32600 if lat >= 0 else 32700) + min(60, int((lon+180)//6)+1)
     transformer = Transformer.from_crs(4326, epsg, always_xy=True)
     reports, cloud, colors, utm = {}, [], [], []
-    limits = None
+    # Pool actual valid pixels across views, so the scene percentiles are
+    # pixel-weighted rather than an average of separate view percentiles.
+    predicted_heights = np.empty(sum(np.count_nonzero(v["valid"]) for v in work.values()), np.float32)
+    height_count = 0
     for i, v in work.items():
         good = v["valid"]
         print(f"[geometry] exporting view {i}", flush=True)
@@ -102,14 +109,16 @@ def export_geometry(out, work, views, frame, args, device, *, truth_views=None):
             overlap = good & (v["count"] > 1)
             if overlap.any():
                 info["overlap_deviation_m"] = float(v["spread"][overlap].mean())
-        bounds = height_range(height, good)
-        if bounds is not None:
-            limits = bounds if limits is None else (min(limits[0], bounds[0]), max(limits[1], bounds[1]))
+        values = height[good & np.isfinite(height)]
+        predicted_heights[height_count:height_count+len(values)] = values
+        height_count += len(values)
         write_map(directory/"height_ellipsoid_m.tif", height)
         write_map(directory/"points_enu.tif", np.where(good[..., None], xyz, np.nan))
         write_map(directory/"support.tif", np.stack([good, v["count"], v["hits"], v["conflicts"],
                                                      v["spread"], v["reprojection"]], -1))
         preview(directory/"confirmed.png", v["hits"] > 0)
+    limits = height_percentile_range(predicted_heights[:height_count], overwrite_input=True)
+    del predicted_heights
     # All views share the same prediction-derived range. Read each exported
     # height map in turn instead of retaining a second scene-sized raster set.
     for i, v in work.items():
@@ -135,7 +144,8 @@ def export_geometry(out, work, views, frame, args, device, *, truth_views=None):
                 write_map(directory/"height_error_m.tif", error)
                 preview(directory/"height_abs_error.png", np.abs(error)/5)
     if not cloud or not sum(map(len, cloud)):
-        return reports, {"confirmed_points": 0, "height_color_range_m": limits}
+        return reports, {"confirmed_points": 0, "height_color_range_m": limits,
+                         "height_color_percentiles": HEIGHT_PERCENTILES}
     points, color, coords = map(np.concatenate, (cloud, colors, utm))
     res = args.dsm_resolution
     x0 = np.floor(coords[:, 0].min()/res)*res
@@ -163,7 +173,7 @@ def export_geometry(out, work, views, frame, args, device, *, truth_views=None):
         return np.stack([np.bincount(labels, weights=v)/n for v in values.T], axis=-1)
     ply(root/"cloud_enu.ply", reduce(points), reduce(color))
     return reports, {"confirmed_points": len(points), "voxels": len(n), "epsg": epsg, "resolution_m": res,
-                     "height_color_range_m": limits}
+                     "height_color_range_m": limits, "height_color_percentiles": HEIGHT_PERCENTILES}
 
 
 def assemble_field(work, options, out, device):
@@ -209,7 +219,7 @@ def render_all(out, field, views, rpcs, corrections, args):
         preview(directory/"rgb.png", rgb)
         preview(directory/"alpha.png", alpha)
         write_map(directory/"up_depth_m.tif", np.where(alpha[..., None] > .05, result[..., 3:5], np.nan))
-        row = rows[name] = dict(coverage=float((alpha>.05).mean()))
+        row = rows[name] = dict(coverage=float((alpha>.05).mean()), resolution_hw=list(hw))
         if view:
             import cv2
             target, good = read_image_tif(view.image_path, return_valid_mask=True)
@@ -232,14 +242,28 @@ def render_all(out, field, views, rpcs, corrections, args):
                            gradient_mae=float(np.mean(gradients)) if gradients else None)
         else:
             row.update(K_512=camera.K.tolist(), w2c=camera.w2c.tolist())
-    for i, view in views.items():
-        camera = (rpcs[i], torch.from_numpy(corrections.get(i, np.eye(3))))
-        render(f"satellite_{i}", camera, view.full_hw, view, i in args.holdout)
+    if args.render_satellites:
+        for i, view in views.items():
+            camera = (rpcs[i], torch.from_numpy(corrections.get(i, np.eye(3))))
+            render(f"satellite_{i}", camera, view.full_hw, view, i in args.holdout)
     bounds = torch.stack((field[:, :3].amin(0), field[:, :3].amax(0)))
-    for angle in (20, 45, 90):
-        for az in ([0] if angle == 90 else [0, 90, 180, 270]):
-            camera = low_angle_camera(bounds, angle, azimuth_deg=az)
-            render(f"e{angle}_a{az}", camera, (args.low_side,)*2)
+    for az in (0, 90, 180, 270):
+        camera = low_angle_camera(bounds, 45, azimuth_deg=az)
+        name = f"e45_a{az}"
+        render(name, camera, (args.low_side,)*2)
+        rows[name].update(elevation_deg=45, azimuth_deg=az)
+    # A resumed run may contain renders from the previous output policy.
+    # Remove only the known generated files, after the new renders succeed.
+    obsolete = [f"e20_a{az}" for az in (0, 90, 180, 270)] + ["e90_a0"]
+    if not args.render_satellites:
+        obsolete += [f"satellite_{i}" for i in views]
+    for name in obsolete:
+        directory = out/"renders"/name
+        if directory.is_dir() and not directory.is_symlink():
+            for file in ("rgb.png", "alpha.png", "up_depth_m.tif", "comparison.png"):
+                (directory/file).unlink(missing_ok=True)
+            if not any(directory.iterdir()):
+                directory.rmdir()
     return rows
 
 
@@ -282,6 +306,7 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
     atomic_json(out/"geometry.json", summary)
     if kind == "gaussians":
         field = assemble_field(work, cfg["stage4"], out, device)
+        del work
         if args.export_ply:
             from render.enu_gaussian_io import _write_ply
             x = field.cpu().numpy()
@@ -306,7 +331,7 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
                      f"{scores} | [预测](geometry/view_{i}/height.png){truth_link} |")
     if scene["height_color_range_m"] is not None:
         lo, hi = scene["height_color_range_m"]
-        lines += ["", f"全场景预测高程色阶范围为 {lo:.3f} 至 {hi:.3f} m，真值图使用同一色阶。"]
+        lines += ["", f"全场景预测高程 P2–P98 色阶范围为 {lo:.3f} 至 {hi:.3f} m，真值图使用同一色阶。"]
     if scene["confirmed_points"]:
         lines += ["", "[整景点云](geometry/cloud_enu.ply) · [DSM](geometry/dsm.png)"]
     if track_metrics is not None:
@@ -316,7 +341,8 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
         lines += ["", "[逐视 RPC 扰动矩阵和其真值逆变换](rpc_perturbation.json)"]
     for name, row in summary.get("renders", {}).items():
         label = "留出" if row.get("heldout") else "回渲染" if "psnr" in row else "合成视角"
-        lines += ["", f"### {name} · {label}", f"覆盖率 {row['coverage']:.2%}"]
+        h, w = row["resolution_hw"]
+        lines += ["", f"### {name} · {label}", f"分辨率 {w}×{h}，覆盖率 {row['coverage']:.2%}"]
         if "psnr" in row:
             lines.append(f"PSNR {row['psnr']:.2f} dB，SSIM {row['ssim']:.4f}")
         lines.append(f"![{name}](renders/{name}/rgb.png)")

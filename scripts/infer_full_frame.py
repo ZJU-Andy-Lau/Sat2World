@@ -48,7 +48,8 @@ def parse_args():
     p.add_argument("--correction", choices=["auto", "verified", "identity", "estimate", "translation", "center", "grid", "hybrid"],
                    default="auto", help="auto uses neural hybrid fitting for evaluation, and optical verification for deployment")
     p.add_argument("--render-tile", type=int, default=512)
-    p.add_argument("--low-side", type=int, default=1024)
+    p.add_argument("--low-side", type=int, default=8192, help="Pixel side length of each native 45-degree render")
+    p.add_argument("--render-satellites", action="store_true", help="Also render original satellite views and compute image metrics")
     p.add_argument("--dsm-resolution", type=float, default=.5)
     p.add_argument("--resume", action="store_true", help="Reuse complete neural predictions in this output")
     p.add_argument("--evaluate", action="store_true", help="Evaluate geometry with fixed truth tracks and truth heights")
