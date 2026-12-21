@@ -31,7 +31,7 @@ def add_track_arguments(parser):
     parser.add_argument("--track-min-views", type=int, default=3, help="Minimum visible cameras per truth track")
     parser.add_argument("--track-height-tolerance", type=float, default=3., help="DSM visibility tolerance in metres")
     parser.add_argument("--track-surface-relief", type=float, default=6., help="Maximum local DSM relief in metres")
-    parser.add_argument("--track-arrow-scale", type=float, default=20., help="Additional residual-arrow magnification before minimum-length display (default 20)")
+    parser.add_argument("--track-arrow-scale", type=float, default=20., help="Multiply residual vector lengths by this factor (default 20)")
     parser.add_argument("--track-truth-root", type=Path, help="Prepared reference images/heights and independent clean RPCs")
 
 
@@ -133,19 +133,26 @@ def _pixel(rc):
     return tuple(np.rint(np.clip(rc[::-1] * 16, -1e8, 1e8)).astype(int))
 
 
-def _draw_arrow(image, point, direction, length, width, color):
-    border = max(1, width // 3)
+def _arrow_polygon(point, direction, length, width, outline=0):
+    """An arrow whose tail-to-tip length is exactly the scaled residual."""
     tip = point + length*direction
     neck = tip - min(length*.45, 1.7*width)*direction
     normal = np.array([-direction[1], direction[0]])
-    triangle = np.array([_pixel(tip), _pixel(neck + 1.2*width*normal),
-                         _pixel(neck - 1.2*width*normal)], dtype=np.int32)
-    start, end = _pixel(point), _pixel(neck)
-    cv2.line(image, start, end, (0, 0, 0), width+2*border, cv2.LINE_AA, 4)
-    cv2.fillConvexPoly(image, triangle, (0, 0, 0), cv2.LINE_AA, 4)
-    cv2.polylines(image, [triangle], True, (0, 0, 0), 2*border, cv2.LINE_AA, 4)
-    cv2.line(image, start, end, color, width, cv2.LINE_AA, 4)
-    cv2.fillConvexPoly(image, triangle, color, cv2.LINE_AA, 4)
+    shaft = (min(width*.5, length/6)+outline)*normal
+    head = (min(width*1.2, length*.3)+outline)*normal
+    return np.stack((point-shaft, neck-shaft, neck-head, tip, neck+head, neck+shaft, point+shaft))
+
+
+def _draw_arrow(image, point, direction, length, width, color):
+    # Grow the arrowhead and shaft width with short vectors instead of
+    # artificially extending their displacement. A flat tail and triangular
+    # tip preserve the endpoints, including at subpixel drawing precision.
+    polygon = np.array([_pixel(p) for p in _arrow_polygon(point, direction, length, width)], dtype=np.int32)
+    border = min(max(1, width//3), int(length//10))
+    if border:
+        outline = np.array([_pixel(p) for p in _arrow_polygon(point, direction, length, width, border)], dtype=np.int32)
+        cv2.fillPoly(image, [outline], (0, 0, 0), cv2.LINE_AA, 4)
+    cv2.fillPoly(image, [polygon], color, cv2.LINE_AA, 4)
 
 
 def _legend_scale(scale, target_length):
@@ -156,7 +163,7 @@ def _legend_scale(scale, target_length):
     return residual, round(residual*scale)
 
 
-def _draw_residual_legend(image, scale, minimum_length):
+def _draw_residual_legend(image, scale):
     """Place a compact legend over the lower-right of the native image."""
     h, w = image.shape[:2]
     font = max(.38, min(1.0, .85*max(h, w)/2048))
@@ -166,7 +173,7 @@ def _draw_residual_legend(image, scale, minimum_length):
     symbol_length = max(24, round(font*50))
     title = f"Residual arrows x{scale:g}"
     labels = ("< 1 px", "1 - 3 px", "> 3 px", "Zero residual", "No intersection")
-    note = f"Min. display: {minimum_length} image px"
+    note = "Length = residual x scale"
     residual, bar_pixels = _legend_scale(scale, max(30, round(font*125)))
     bar_label = f"{residual:g} px residual"
 
@@ -209,27 +216,32 @@ def _draw_residual_legend(image, scale, minimum_length):
 
 def _arrows(rgb, truth, projected, path, scale):
     image = rgb.copy()
-    # Keep the shaft readable at the native image size. Magnified images
-    # enlarge short nonzero vectors a little further for directional clarity.
+    # Keep the maximum shaft width readable at the native image size.
     width = max(4, min(12, round(max(image.shape[:2]) * .003)))
     border = max(1, width // 3)
-    minimum_length = (6 if scale > 1 else 4) * width
 
     for point, estimate in zip(truth, projected, strict=True):
-        start = _pixel(point)
-        cv2.circle(image, start, width*16, (0, 0, 0), border+2, cv2.LINE_AA, 4)
-        cv2.circle(image, start, width*16, (255, 255, 255), border, cv2.LINE_AA, 4)
         if not np.isfinite(estimate).all():
+            start = _pixel(point)
+            cv2.circle(image, start, width*16, (0, 0, 0), border+2, cv2.LINE_AA, 4)
+            cv2.circle(image, start, width*16, (255, 255, 255), border, cv2.LINE_AA, 4)
             continue
         delta = estimate-point
         error = float(np.linalg.norm(delta))
         color = _GREEN if error < 1 else _YELLOW if error <= 3 else _RED
         if error == 0:
             # A zero vector has no direction; mark it as a green ring.
+            start = _pixel(point)
+            cv2.circle(image, start, width*16, (0, 0, 0), border+2, cv2.LINE_AA, 4)
             cv2.circle(image, start, width*16, color, border, cv2.LINE_AA, 4)
             continue
-        _draw_arrow(image, point, delta/error, min(max(scale*error, minimum_length), 1e6), width, color)
-    _draw_residual_legend(image, scale, minimum_length)
+        length = scale*error
+        if not math.isfinite(length):
+            # An overflowed vector extends far beyond the image; only its
+            # clipped shaft can be visible. Keep its direction well-defined.
+            length = 4*math.hypot(*image.shape[:2])
+        _draw_arrow(image, point, delta/error, length, width, color)
+    _draw_residual_legend(image, scale)
     Image.fromarray(image).save(path)
 
 
@@ -362,9 +374,9 @@ def evaluate_calibration_tracks(views, frame, corrections, output, args, *, trut
     lines += ["", f"整体 MAE 从 {fmt(summary['overall']['before']['mean_px'])} px 变化到 "
                     f"{fmt(summary['overall']['after']['mean_px'])} px。", "",
               "[观测明细](observations.csv) · [每条 track](tracks.csv) · [每视图](views.csv) · [误差矩阵](track_view_errors_px.csv)",
-              "", "箭头以真值像点为起点，方向指向重投影像点。基准图和放大图的非零残差最小显示长度分别为箭杆宽度的四倍和六倍。绿色 <1 px，黄色 1–3 px，红色 >3 px，颜色由原始误差决定。零残差为绿色圈，无法交会为白圈。右下角图例的比例尺对应达到最小显示长度以上的箭头，短残差箭头用于指示方向，实际误差请查阅表格。"]
+              "", "箭头以真值像点为起点，方向指向重投影像点，显示长度严格等于残差乘以放大倍率。绿色 <1 px，黄色 1–3 px，红色 >3 px，颜色由原始误差决定。零残差为绿色圈，无法交会为白圈。右下角图例的比例尺适用于所有非零残差，极短箭头受图像像素分辨率限制。"]
     if args.track_arrow_scale > 1:
-        lines.append(f"文件名带 x{args.track_arrow_scale:g} 的图像先按相应倍数放大位移，再应用最小显示长度。")
+        lines.append(f"文件名带 x{args.track_arrow_scale:g} 的图像将位移放大相应倍数。")
     if same_rpc:
         lines.append("本次真值像点由输入 RPC 构造，校正前误差理论上接近零。该结果衡量相对于输入 RPC 的一致性。")
     if not applied_views:

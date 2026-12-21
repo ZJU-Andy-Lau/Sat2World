@@ -178,26 +178,34 @@ def test_residual_arrow_has_visible_shaft_and_outline(tmp_path):
 
 def test_short_arrows_preserve_direction_and_color_without_labels(tmp_path, monkeypatch):
     import cv2
-    from engine.full_frame_track_evaluation import _arrows
+    from engine import full_frame_track_evaluation as evaluation
 
-    captions = []
+    captions, vectors = [], []
     put_text = cv2.putText
+    draw_arrow = evaluation._draw_arrow
 
     def capture(image, text, pos, *args):
         captions.append((text, pos))
         return put_text(image, text, pos, *args)
 
+    def capture_arrow(image, point, direction, length, width, color):
+        if point[0] < 1000:
+            vectors.append((length, direction.copy(), color))
+        return draw_arrow(image, point, direction, length, width, color)
+
     monkeypatch.setattr(cv2, "putText", capture)
+    monkeypatch.setattr(evaluation, "_draw_arrow", capture_arrow)
     image = np.full((2048, 2048, 3), 180, dtype=np.uint8)
     truth = np.array([[row, 500.] for row in (100, 200, 300, 400, 500, 600)])
     projected = truth + np.array([[0, .01], [0, 1.], [0, 3.], [0, 3.01], [0, 0], [np.nan, np.nan]])
     path = tmp_path/"short.png"
-    _arrows(image, truth, projected, path, 1.)
+    evaluation._arrows(image, truth, projected, path, 1.)
     rgb = np.asarray(Image.open(path))
-    for row, color in zip((100, 200, 300, 400), ((60,235,90), (255,235,0), (255,235,0), (255,55,75))):
-        np.testing.assert_array_equal(rgb[row, 512], color)
-        # All four nonzero errors have a visible triangular head and shaft.
-        assert (rgb[row-5:row+6, 516:520] == color).all(-1).sum() > 10
+    np.testing.assert_allclose([v[0] for v in vectors], [.01, 1., 3., 3.01])
+    np.testing.assert_allclose([v[1] for v in vectors], np.tile([0.,1.], (4,1)))
+    assert [v[2] for v in vectors] == [(60,235,90), (255,235,0), (255,235,0), (255,55,75)]
+    for row in (100, 200, 300, 400):
+        np.testing.assert_array_equal(rgb[row, 512], (180,180,180))
         np.testing.assert_array_equal(rgb[row, 487], (180,180,180))
     np.testing.assert_array_equal(rgb[500, 512], (180,180,180))
     np.testing.assert_array_equal(rgb[600, 512], (180,180,180))
@@ -205,7 +213,7 @@ def test_short_arrows_preserve_direction_and_color_without_labels(tmp_path, monk
     assert {"< 1 px", "1 - 3 px", "> 3 px", "Zero residual", "No intersection"} <= {s for s,_ in captions}
 
 
-def test_residual_legend_uses_requested_scale_and_minimum(tmp_path, monkeypatch):
+def test_residual_legend_uses_requested_scale_and_proportional_lengths(tmp_path, monkeypatch):
     import argparse
     import cv2
     from engine.full_frame_track_evaluation import _arrows, _legend_scale, add_track_arguments
@@ -237,13 +245,30 @@ def test_residual_legend_uses_requested_scale_and_minimum(tmp_path, monkeypatch)
     path = tmp_path/"x20.png"
     _arrows(image, truth, truth+np.array([[0., .1], [0., 3.]]), path, 20.)
     rgb = np.asarray(Image.open(path))
-    np.testing.assert_array_equal(rgb[500, 531], (60,235,90))
-    np.testing.assert_array_equal(rgb[500, 545], (180,180,180))
+    assert np.any(rgb[500, 500:503] != 180)
+    np.testing.assert_array_equal(rgb[500, 510], (180,180,180))
     np.testing.assert_array_equal(rgb[600, 555], (255,235,0))
     np.testing.assert_array_equal(rgb[600, 570], (180,180,180))
-    assert {"Residual arrows x20", "5 px residual", "Min. display: 36 image px"} <= {t for t,_ in texts}
+    assert {"Residual arrows x20", "5 px residual", "Length = residual x scale"} <= {t for t,_ in texts}
     assert len(bars) == 1 and bars[0][1][0]-bars[0][0][0] == 100
     assert all(x > 1024 and y > 1024 for _, (x,y) in texts)
+
+
+def test_arrow_geometry_has_exact_tail_and_tip_for_any_length():
+    from engine.full_frame_track_evaluation import _arrow_polygon
+
+    point = np.array([100.125, 200.375])
+    for delta in (np.array([.01, 0.]), np.array([.25, -.4]), np.array([1., 2.]), np.array([-3., -4.])):
+        error = np.linalg.norm(delta)
+        direction = delta/error
+        for scale in (1., 20., 35.5):
+            length = scale*error
+            for outline in (0, 2):
+                vertices = _arrow_polygon(point, direction, length, 6, outline)
+                np.testing.assert_allclose(vertices[3], point+scale*delta, atol=1e-12, rtol=0.)
+                longitudinal = (vertices-point) @ direction
+                assert longitudinal.min() == pytest.approx(0., abs=1e-12)
+                assert longitudinal.max() == pytest.approx(length, abs=1e-12)
 
 
 def test_truth_tracks_are_saved_before_noise_and_reused(scene, tmp_path, monkeypatch):
