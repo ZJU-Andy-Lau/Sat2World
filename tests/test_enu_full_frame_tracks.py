@@ -180,7 +180,14 @@ def test_short_arrows_preserve_direction_and_color_without_labels(tmp_path, monk
     import cv2
     from engine.full_frame_track_evaluation import _arrows
 
-    monkeypatch.setattr(cv2, "putText", lambda *a, **k: pytest.fail("residual images must have no numeric labels"))
+    captions = []
+    put_text = cv2.putText
+
+    def capture(image, text, pos, *args):
+        captions.append((text, pos))
+        return put_text(image, text, pos, *args)
+
+    monkeypatch.setattr(cv2, "putText", capture)
     image = np.full((2048, 2048, 3), 180, dtype=np.uint8)
     truth = np.array([[row, 500.] for row in (100, 200, 300, 400, 500, 600)])
     projected = truth + np.array([[0, .01], [0, 1.], [0, 3.], [0, 3.01], [0, 0], [np.nan, np.nan]])
@@ -194,6 +201,49 @@ def test_short_arrows_preserve_direction_and_color_without_labels(tmp_path, monk
         np.testing.assert_array_equal(rgb[row, 487], (180,180,180))
     np.testing.assert_array_equal(rgb[500, 512], (180,180,180))
     np.testing.assert_array_equal(rgb[600, 512], (180,180,180))
+    assert captions and all(x > 1024 and y > 1024 for _, (x,y) in captions)
+    assert {"< 1 px", "1 - 3 px", "> 3 px", "Zero residual", "No intersection"} <= {s for s,_ in captions}
+
+
+def test_residual_legend_uses_requested_scale_and_minimum(tmp_path, monkeypatch):
+    import argparse
+    import cv2
+    from engine.full_frame_track_evaluation import _arrows, _legend_scale, add_track_arguments
+
+    parser = argparse.ArgumentParser()
+    add_track_arguments(parser)
+    assert parser.parse_args([]).track_arrow_scale == 20.
+    assert parser.parse_args(["--track-arrow-scale", "35"]).track_arrow_scale == 35.
+    assert _legend_scale(20., 106) == (5., 100)
+    for scale in (1., 10., 20., 35., 100.):
+        residual, length = _legend_scale(scale, 100)
+        assert length == round(residual*scale) and 0 < length <= 100
+    texts, bars = [], []
+    put_text, line = cv2.putText, cv2.line
+
+    def capture_text(image, value, pos, *args):
+        texts.append((value, pos))
+        return put_text(image, value, pos, *args)
+
+    def capture_line(image, start, end, color, *args):
+        if color == (255,255,255) and start[1] == end[1]:
+            bars.append((start, end))
+        return line(image, start, end, color, *args)
+
+    monkeypatch.setattr(cv2, "putText", capture_text)
+    monkeypatch.setattr(cv2, "line", capture_line)
+    image = np.full((2048,2048,3), 180, dtype=np.uint8)
+    truth = np.array([[500., 500.], [600., 500.]])
+    path = tmp_path/"x20.png"
+    _arrows(image, truth, truth+np.array([[0., .1], [0., 3.]]), path, 20.)
+    rgb = np.asarray(Image.open(path))
+    np.testing.assert_array_equal(rgb[500, 531], (60,235,90))
+    np.testing.assert_array_equal(rgb[500, 545], (180,180,180))
+    np.testing.assert_array_equal(rgb[600, 555], (255,235,0))
+    np.testing.assert_array_equal(rgb[600, 570], (180,180,180))
+    assert {"Residual arrows x20", "5 px residual", "Min. display: 36 image px"} <= {t for t,_ in texts}
+    assert len(bars) == 1 and bars[0][1][0]-bars[0][0][0] == 100
+    assert all(x > 1024 and y > 1024 for _, (x,y) in texts)
 
 
 def test_truth_tracks_are_saved_before_noise_and_reused(scene, tmp_path, monkeypatch):
