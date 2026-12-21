@@ -9,6 +9,7 @@ import rasterio
 import torch
 
 from dataset.io import height_tif_handles, read_height_tif, read_image_tif
+from engine.full_frame_block_index import export_block_overviews
 from engine.height_visualization import HEIGHT_PERCENTILES, height_image, height_percentile_range, height_range
 from geometry.enu_scene_calibration import calibrate
 from geometry.enu_mosaic import check_views, merge_windows
@@ -342,7 +343,9 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
                        views=[dict(view_id=i, window_rc_hw=list(win))
                               for i, win in zip(group["ids"], group["windows"], strict=True)])
         block_rows.append(row)
-    block_summary = dict(planned=len(groups), exported=len(block_records), index="geometry/blocks/index.json")
+    overviews = export_block_overviews(block_root, views, block_rows)
+    block_summary = dict(planned=len(groups), exported=len(block_records), index="geometry/blocks/index.json",
+                         overview_images=overviews)
     atomic_json(block_root/"index.json", {**block_summary, "height_color_percentiles": HEIGHT_PERCENTILES,
                                           "blocks": block_rows})
     (out/"windows.jsonl").write_text("".join(json.dumps(g)+"\n" for g in groups))
@@ -394,7 +397,11 @@ def reconstruct(model, cfg, kind, device, precision, args, all_views, views, gro
         lo, hi = scene["height_color_range_m"]
         lines += ["", f"全场景预测高程 P1–P99 色阶范围为 {lo:.3f} 至 {hi:.3f} m，真值图使用同一色阶。"]
     lines += ["", f"逐块高程已导出 {block_summary['exported']}/{block_summary['planned']} 组，块内共用预测色阶。",
-              "[推理块高程索引](geometry/blocks/index.json)"]
+              "[推理块高程索引](geometry/blocks/index.json)",
+              "", "原图分块定位图的六位编号对应 `block_<编号>`，相同窗口的多个编号合并显示。R 表示未参与融合，X 表示未完成编码。", ""]
+    for i, pages in overviews.items():
+        links = " · ".join(f"[第 {n} 页](geometry/blocks/{page})" for n, page in enumerate(pages, 1))
+        lines.append(f"- 视图 {i}{'（参考视图）' if int(i) == ref else ''} {links}")
     if scene["confirmed_points"]:
         lines += ["", "[整景点云](geometry/cloud_enu.ply) · [DSM](geometry/dsm.png)"]
     if track_metrics is not None:

@@ -255,6 +255,52 @@ def test_window_elevation_uses_unfused_predictions_and_source_crop(tmp_path):
     assert other["status"] == "rejected" and not other["included_in_fusion"]
 
 
+def test_block_overviews_show_exact_windows_and_all_duplicate_ids(tmp_path, monkeypatch):
+    import cv2
+    from PIL import Image
+    from engine import full_frame_block_index as index
+
+    views = {4: SimpleNamespace(image_path="view4", full_hw=(1024, 1024)),
+             77: SimpleNamespace(image_path="view77", full_hw=(1024, 1024))}
+    monkeypatch.setattr(index, "read_image_tif", lambda *a, **kw: (torch.full((3, 1024, 1024), .4), None))
+    blocks = [dict(block_id=f"block_{i:06d}", status=status, views=[dict(view_id=4, window_rc_hw=window)])
+              for i, (status, window) in enumerate((
+                  ("fused", [80, 90, 512, 512]), ("rejected", [80, 90, 512, 512]),
+                  ("not_encoded", [200, 250, 512, 512]), ("fused", [80, 91, 512, 512])))]
+    captions = []
+    put_text = cv2.putText
+
+    def capture(image, text, *args):
+        captions.append(text)
+        return put_text(image, text, *args)
+
+    monkeypatch.setattr(cv2, "putText", capture)
+    outputs = index.export_block_overviews(tmp_path, views, blocks)
+    assert outputs["4"] == ["overviews/view_4_blocks.png"]
+    assert outputs["77"] == ["overviews/view_77_blocks.png"]
+    assert any("000000 / 000001 (R)" == text for text in captions)
+    assert "000002 (X)" in captions and "000003" in captions
+    assert "No planned blocks" in captions
+    rgb = np.asarray(Image.open(tmp_path/outputs["4"][0]))
+    assert rgb.shape == (1024, 1024, 3)
+    # Independently check the lower edge of the unique window, and an untouched pixel.
+    np.testing.assert_array_equal(rgb[711, 500], index._COLORS[2])
+    np.testing.assert_array_equal(rgb[10, 10], [102,102,102])
+
+
+def test_dense_window_index_keeps_every_label_without_overlap():
+    from engine.full_frame_block_index import _layout
+
+    windows = {(i, i, 64, 64): [(f"block_{i:06d}", "fused")] for i in range(20)}
+    pages = _layout(windows, (128,128), .5, 1, 4)
+    captions = [text for page in pages for item in page for text in item[3]]
+    assert len(pages) > 1 and set(captions) == {f"{i:06d}" for i in range(20)}
+    for page in pages:
+        for i, item in enumerate(page):
+            x, y, x1, y1 = item[2]
+            assert all(x1 <= p[2][0] or x >= p[2][2] or y1 <= p[2][1] or y >= p[2][3] for p in page[:i])
+
+
 def test_full_frame_default_render_policy(tmp_path, monkeypatch):
     import sys
     from engine import enu_full_frame as full

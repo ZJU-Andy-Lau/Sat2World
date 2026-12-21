@@ -100,6 +100,8 @@ D 的角点总位移不超过 10 px，逆矩阵受模型输出范围约束，本
 - geometry/view_i 下有椭球高、场景 ENU 点图和支持栅格。support.tif 六个波段为有效标记、融合贡献数、跨视支持数、冲突数、相对锚点的加权 RMS 距离及自身回投误差。geometry 下有场景 ENU 彩色点云和 UTM DSM，DSM 取有跨视支持且支持票不低于冲突票的点中各网格最高高程，同时输出计数。高程单位均为米，未覆盖区域为 NoData。
 - 全场景合并各视图的有效预测像素，使用 1%–99% 分位数构建深蓝、青色、绿色、黄色的统一色阶，记录为 `geometry.json` 中的 `scene.height_color_range_m` 和 `scene.height_color_percentiles`。`geometry/view_i/height.png` 为预测图，评估时额外生成 `height_truth.png`，二者使用相同色阶，超出范围的预测或真值映射至端点，无效像素为黑色。`geometry/dsm.png` 也采用此色阶，原始数值高程与误差计算保持原有精度。
 - `geometry/blocks/block_000000/view_i/` 保存各推理块整景融合前的原生 512×512 高程预测图和 `--evaluate` 时对应原图窗口的真值图。每组块合并其多视有效预测像素计算独立 P1–P99 色阶，组内预测及真值共享此范围。`metadata.json` 记录逐视原图行列窗口与色阶，`geometry/blocks/index.json` 汇总全部推理块。未通过校正后足迹检查但已完成神经编码的块也导出其重建高程，标明未参与融合。编码前失败的块在索引记录原因。
+- `geometry/blocks/overviews/view_<id>_blocks.png` 为该视图原图上的实际窗口范围和六位块编号，例如 `000017` 对应 `geometry/blocks/block_000017/`。同一视图的完全相同窗口合并标注所有编号，彩色框与编号背景边框对应；R 表示未参与融合，X 表示未完成编码。标签避让重叠，极密集的视图自动生成额外的分页定位图，全部路径记录在 `index.json` 的 `overview_images` 字段及整景报告中。
+- 对已经完成逐块高程导出的测试，在仓库根目录运行 `python -m scripts.plot_full_frame_blocks --inference-dir ./work_dirs/scene_072_test ./work_dirs/scene_079_test` 即可补生成定位图。也可传入 `--all-scenes` 推理的根输出目录，脚本会处理其中各 `scene_<id>` 子目录。若输入数据移动过，附加 `--input` 指向新数据根目录。
 - gaussians/view_i.npz 保存 14 列属性和源像素，定义见 format.json。renders 默认仅保留相对水平面 45° 的四个方位（0°、90°、180°、270°），每张图同时输出 alpha、场景 Up 和排序深度。恢复旧推理目录时，在新渲染成功后清理旧策略生成的 20°、俯视和未请求的卫星渲染文件。`--render-satellites` 额外保留每个原生卫星视角，卫星深度为全局最高 Up 加 1 再减当前 Up，针孔深度为相机 z。卫星指标在真实目标图的有效像素上计算，未覆盖区域计入误差。
 - report.md 供浏览，summary.json、geometry.json 和 calibration.json 供数值分析。XY 与 XYZ 真值由原始 RPC 和 height 反算，无法独立检验原 RPC 的绝对定位精度。
 
